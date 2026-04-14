@@ -63,6 +63,7 @@ def build_mesh(
     air_margin_factor: float = 1.5,
     core_target: float = 5e-4,
     air_target: float = 1e-3,
+    gap_refinements: list[tuple[float, float, float]] | None = None,
 ) -> MeshDiagnostics:
     """Build the 2D conforming mesh and return diagnostics + paths.
 
@@ -74,6 +75,8 @@ def build_mesh(
         air_margin_factor: Air rectangle is (component bbox) * this factor.
         core_target: Target element size in the core [m].
         air_target: Target element size in outer air [m].
+        gap_refinements: Optional list of (x, y, gap_length) in the 2D section
+            plane where local mesh refinement should be applied (e.g. air gaps).
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -319,11 +322,23 @@ def build_mesh(
         gmsh.model.mesh.field.setNumber(core_field, "VIn", core_target)
         gmsh.model.mesh.field.setNumber(core_field, "VOut", air_target)
 
+        all_fields = [thr_field, const_field, core_field]
+
+        # Gap fringing refinement: small elements near air-gap regions
+        if gap_refinements:
+            for i, (gx, gy, g_len) in enumerate(gap_refinements):
+                ball = gmsh.model.mesh.field.add("Ball")
+                gmsh.model.mesh.field.setNumber(ball, "XCenter", gx)
+                gmsh.model.mesh.field.setNumber(ball, "YCenter", gy)
+                gmsh.model.mesh.field.setNumber(ball, "ZCenter", 0.0)
+                gmsh.model.mesh.field.setNumber(ball, "Radius", max(g_len * 5.0, 0.5e-3))
+                gmsh.model.mesh.field.setNumber(ball, "VIn", max(g_len / 2.0, first_layer))
+                gmsh.model.mesh.field.setNumber(ball, "VOut", air_target)
+                all_fields.append(ball)
+
         # Combine via Min
         min_field = gmsh.model.mesh.field.add("Min")
-        gmsh.model.mesh.field.setNumbers(
-            min_field, "FieldsList", [thr_field, const_field, core_field]
-        )
+        gmsh.model.mesh.field.setNumbers(min_field, "FieldsList", all_fields)
         gmsh.model.mesh.field.setAsBackgroundMesh(min_field)
         gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
         gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)

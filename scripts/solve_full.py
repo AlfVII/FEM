@@ -122,12 +122,26 @@ def main() -> None:
     # Build 3D + section + mesh
     tagged = build_tagged_solids(mas, include_bobbin=False)
     faces = section_solids_xy(tagged)
+
+    # Extract air-gap coordinates for local mesh refinement (fringing fields)
+    gap_refinements: list[tuple[float, float, float]] = []
+    core_fd = mas["magnetic"]["core"]["functionalDescription"]
+    for gap in core_fd.get("gapping", []):
+        coords = gap.get("coordinates")
+        g_len = gap.get("length")
+        if coords is not None and g_len is not None:
+            # 2D axisymmetric section at z=0: use (r=abs(x), z=y)
+            r = abs(float(coords[0]))
+            z = float(coords[1])
+            gap_refinements.append((r, z, float(g_len)))
+
     mesh_diag = build_mesh(
         tagged_faces=faces,
         frequency=frequency,
         wire_sigma=wire_props.sigma,
         output_dir=ROOT / "scratch",
         base_name="solve",
+        gap_refinements=gap_refinements,
     )
     print(f"[mesh] {mesh_diag.msh_path}  cond_elems={mesh_diag.conductor_elem_counts}")
     print(f"[mesh] roles -> tags: {list(mesh_diag.role_to_gmsh_tags)}")

@@ -80,10 +80,11 @@ def build_and_run(
     })
     is_flyback = (topology or "").lower() == "flyback"
 
-    def _make_case(role_polarity_override: dict[str, float] | None):
+    def _make_case(role_polarity_override: dict[str, float] | None, I_drive: float | None = None):
         # turn_J_peak now stores signed current [A] per body (not current density)
         turn_I: dict[str, float] = {}
         turn_tag_signs: dict[str, dict[int, int]] = {}
+        I0 = I_drive if I_drive is not None else I_peak
         for role, area in turn_area_by_role.items():
             if role_polarity_override is not None:
                 polarity = role_polarity_override.get(role, 0.0)
@@ -98,7 +99,7 @@ def build_and_run(
             n_par = turn_n_parallels.get(role, 1)
             # _plus bodies carry +I/n_par, _minus carry -I/n_par
             sign = +1.0 if role.endswith("_plus") else -1.0
-            I_body = I_peak / max(n_par, 1) * polarity * sign
+            I_body = I0 / max(n_par, 1) * polarity * sign
             turn_I[role] = I_body
             turn_tag_signs[role] = {
                 physical_to_body[role][0]: int(sign),
@@ -154,7 +155,7 @@ def build_and_run(
         override_pri = {r: (+1.0 if r.split("_")[1] == pri else 0.0) for r in turn_area_by_role}
         override_sec = {r: (+1.0 if r.split("_")[1] == sec else 0.0) for r in turn_area_by_role}
 
-        def _run_case(override, subdir_name):
+        def _run_case(override, subdir_name, I_drive: float | None = None):
             import shutil as _sh
             sub = work_dir / subdir_name
             sub.mkdir(exist_ok=True)
@@ -163,7 +164,7 @@ def build_and_run(
             if sub_mesh.exists():
                 _sh.rmtree(sub_mesh)
             _sh.copytree(mesh_dir, sub_mesh)
-            case_x = _make_case(role_polarity_override=override)
+            case_x = _make_case(role_polarity_override=override, I_drive=I_drive)
             sif_x = sub / "case.sif"
             ids_x = write_sif(case_x, sif_x)
             run_elmer(sub)
@@ -276,6 +277,27 @@ def build_and_run(
         )
         core_result = results_final
         cu_result = results_final
+
+        # 4d) Magnetizing-current solve for voltage-fed transformers.
+        # The load-coupled solve above uses the actual winding currents, which
+        # largely cancel in the core for voltage-fed topologies (Forward, LLC,
+        # Push-Pull, etc.).  The core flux is set by the magnetizing current
+        # I_mag = V_pri / (jωL11).  Run an extra primary-only solve at I_mag
+        # and use its B-field and core loss as the physically correct result.
+        if V_primary_peak is not None and L11 > 0:
+            omega = 2.0 * math.pi * frequency
+            I_mag = V_primary_peak / (omega * L11)
+            vtu_mag, _ = _run_case(override_pri, "mag_only", I_drive=I_mag)
+            results_mag = compute_results(
+                vtu_path=vtu_mag, core_props=core_props, wire_props=wire_props,
+                frequency=frequency, I_peak=I_mag,
+                body_name_to_tag=phys_to_body, temperature=temperature,
+                turn_polarity=override_pri, turn_n_parallels=turn_n_parallels,
+            )
+            core_result = results_mag
+            print(f"[xfmr] Magnetizing solve: I_mag={I_mag:.4f} A, "
+                  f"B_peak={results_mag.B_peak_core*1e3:.2f} mT, "
+                  f"P_core={results_mag.P_core_iGSE*1e6:.1f} µW")
 
     # 6) Electrostatic: one solve per winding, +1 V on the active winding,
     # all others grounded, cores and far-field grounded. From each solve,
