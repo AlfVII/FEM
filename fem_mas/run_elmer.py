@@ -1,0 +1,635 @@
+"""Glue: mesh -> ElmerGrid -> SIF writer -> ElmerSolver -> scalar parse."""
+from __future__ import annotations
+import math
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import math
+from types import SimpleNamespace
+
+from .elmer_writer import (
+    ElmerCaseInputs,
+    convert_gmsh_to_elmer,
+    parse_elmer_mesh_bodies,
+    run_elmer,
+    write_sif,
+    write_sif_transient,
+    write_statelec_sif,
+)
+from .materials import CoreProps, WireProps
+from .meshing import MeshDiagnostics
+
+
+@dataclass
+class ElmerResults:
+    L_m: float | None
+    L_leak: float | None
+    P_cu: float | None
+    P_core_iGSE: float | None
+    P_core_eddy: float | None
+    B_peak_core: float | None
+    energy_method_L: float | None
+    C_stray: float | None                          # legacy scalar (trace of matrix)
+    C_matrix: dict[str, dict[str, float]] | None   # full Maxwell C matrix per winding
+    raw_scalars_path: Path
+    case_dir: Path
+    vtu_path: Path
+
+
+def _per_region_areas(mesh_diag: MeshDiagnostics, role_to_area: dict[str, float]) -> dict[str, float]:
+    return role_to_area
+
+
+def _compute_J_peak(I_peak: float, turn_area: float) -> float:
+    return I_peak / turn_area
+
+
+def build_and_run(
+    mesh_diag: MeshDiagnostics,
+    core_props: CoreProps,
+    wire_props: WireProps,
+    frequency: float,
+    I_peak: float,
+    turn_area_by_role: dict[str, float],
+    component_depth: float,
+    work_dir: Path,
+    temperature: float = 25.0,
+    turn_polarity_by_role: dict[str, float] | None = None,
+    turn_n_parallels_by_role: dict[str, int] | None = None,
+    V_primary_peak: float | None = None,
+    Z_load: complex | float | None = None,
+) -> ElmerResults:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    # 1) Convert gmsh mesh to Elmer
+    mesh_dir = convert_gmsh_to_elmer(mesh_diag.msh_path, work_dir)
+
+    # 2) Build physical→Elmer body map from mesh.names
+    phys_to_body, phys_to_boundary = parse_elmer_mesh_bodies(mesh_dir)
+    physical_to_body: dict[str, list[int]] = {
+        name: [bid] for name, bid in phys_to_body.items()
+    }
+
+    # 3) Per-turn J_peak, with per-winding polarity applied.
+    turn_polarity_by_role = turn_polarity_by_role or {}
+    turn_n_parallels = turn_n_parallels_by_role or {}
+
+    def _make_case(role_polarity_override: dict[str, float] | None):
+        # turn_J_peak now stores signed current [A] per body (not current density)
+        turn_I: dict[str, float] = {}
+        turn_tag_signs: dict[str, dict[int, int]] = {}
+        for role, area in turn_area_by_role.items():
+            if role_polarity_override is not None:
+                polarity = role_polarity_override.get(role, 0.0)
+            else:
+                polarity = turn_polarity_by_role.get(role, 1.0)
+            n_par = turn_n_parallels.get(role, 1)
+            # _plus bodies carry +I/n_par, _minus carry -I/n_par
+            sign = +1.0 if role.endswith("_plus") else -1.0
+            I_body = I_peak / max(n_par, 1) * polarity * sign
+            turn_I[role] = I_body
+            turn_tag_signs[role] = {
+                physical_to_body[role][0]: int(sign),
+            } if role in physical_to_body else {}
+        return ElmerCaseInputs(
+            omega=2.0 * math.pi * frequency,
+            physical_to_body=physical_to_body,
+            core_props=core_props,
+            wire_props=wire_props,
+            turn_J_peak=turn_I,
+            turn_tag_signs=turn_tag_signs,
+        )
+
+    # 4a) Main solve: OP-assignment excitation.
+    case = _make_case(role_polarity_override=None)
+    sif_path = work_dir / "case.sif"
+    sif_body_ids = write_sif(case, sif_path)
+    run_elmer(work_dir)
+
+    # 5a) Post-process main VTU for OP-based results.
+    from .postprocess import compute_results, compute_c_stray
+    # Elmer may write VTU to work_dir or mesh_dir depending on configuration.
+    vtu_path = work_dir / "case_t0001.vtu"
+    if not vtu_path.exists():
+        vtu_path = mesh_dir / "case_t0001.vtu"
+    results = compute_results(
+        vtu_path=vtu_path,
+        core_props=core_props,
+        wire_props=wire_props,
+        frequency=frequency,
+        I_peak=I_peak,
+        body_name_to_tag=sif_body_ids,
+        temperature=temperature,
+        turn_polarity=turn_polarity_by_role,
+        turn_n_parallels=turn_n_parallels,
+    )
+
+    # 4b) Multi-winding path: linear-superposition transformer solve.
+    # Run primary-only and secondary-only FEAs to extract the inductance
+    # matrix [L11 M; M L22]. Then analytically solve the 2×2 harmonic system
+    # for the true complex secondary current under the user-specified load
+    # impedance, and run ONE final FEA with complex current densities on
+    # both coils. The final solve captures the real load-coupled core flux.
+    turn_windings = sorted({
+        role.split("_")[1] for role in turn_area_by_role.keys()
+    })
+    L_leak = None
+    L_m = results.L_m
+    core_result = results
+    cu_result = results
+    if len(turn_windings) >= 2:
+        L_leak = results.L_m  # balanced-OP run ≈ leakage
+
+        pri = turn_windings[0]
+        sec = turn_windings[1]
+        override_pri = {r: (+1.0 if r.split("_")[1] == pri else 0.0) for r in turn_area_by_role}
+        override_sec = {r: (+1.0 if r.split("_")[1] == sec else 0.0) for r in turn_area_by_role}
+
+        def _run_case(override, subdir_name):
+            import shutil as _sh
+            sub = work_dir / subdir_name
+            sub.mkdir(exist_ok=True)
+            # Always refresh mesh copy so it matches the current solve geometry.
+            sub_mesh = sub / "mesh"
+            if sub_mesh.exists():
+                _sh.rmtree(sub_mesh)
+            _sh.copytree(mesh_dir, sub_mesh)
+            case_x = _make_case(role_polarity_override=override)
+            sif_x = sub / "case.sif"
+            ids_x = write_sif(case_x, sif_x)
+            run_elmer(sub)
+            return sub_mesh / "case_t0001.vtu", ids_x
+
+        vtu_pri, ids_pri = _run_case(override_pri, "pri_only")
+        vtu_sec, ids_sec = _run_case(override_sec, "sec_only")
+
+        # Extract L11 from the primary-only solve with polarity={pri:1, sec:0}
+        # Extract M  from the primary-only solve with polarity={pri:0, sec:1}
+        #   (reuses compute_results: it integrates A_primary against a
+        #    hypothetical unit J in the secondary region → flux linkage / I_p)
+        # Extract L22 from the secondary-only solve with polarity={pri:0, sec:1}
+        results_pri = compute_results(
+            vtu_path=vtu_pri, core_props=core_props, wire_props=wire_props,
+            frequency=frequency, I_peak=I_peak,
+            body_name_to_tag=ids_pri, temperature=temperature,
+            turn_polarity=override_pri, turn_n_parallels=turn_n_parallels,
+        )
+        results_M = compute_results(
+            vtu_path=vtu_pri, core_props=core_props, wire_props=wire_props,
+            frequency=frequency, I_peak=I_peak,
+            body_name_to_tag=ids_pri, temperature=temperature,
+            turn_polarity=override_sec,  # integrate A_pri over secondary region
+            turn_n_parallels=turn_n_parallels,
+        )
+        results_sec = compute_results(
+            vtu_path=vtu_sec, core_props=core_props, wire_props=wire_props,
+            frequency=frequency, I_peak=I_peak,
+            body_name_to_tag=ids_sec, temperature=temperature,
+            turn_polarity=override_sec, turn_n_parallels=turn_n_parallels,
+        )
+        L11 = results_pri.L_m
+        L22 = results_sec.L_m
+        M = results_M.L_m
+        L_m = L11
+
+        # Resolve the load impedance. Default: if Z_load not provided, fall
+        # back to the MAS voltage/current ratio on secondary.
+        omega = 2.0 * math.pi * frequency
+        if Z_load is None:
+            # No user-provided load; treat secondary as open (Z→∞). In that
+            # limit I_s → 0, which reproduces our old "primary-only" result.
+            I_p = I_peak
+            I_s = 0.0 + 0.0j
+        else:
+            I_p = I_peak
+            Z = complex(Z_load)
+            # 2×2 transformer equations:
+            #   V_p = jωL11·I_p + jωM·I_s
+            #   V_s = jωM·I_p + jωL22·I_s = −Z·I_s
+            # → I_s = −jωM·I_p / (Z + jωL22)
+            I_s = -(1j * omega * M * I_p) / (Z + 1j * omega * L22)
+
+        print(
+            f"[xfmr] L11={L11*1e9:.2f} nH, L22={L22*1e9:.2f} nH, M={M*1e9:.2f} nH"
+        )
+        denom = (L11 * L22) ** 0.5
+        if denom > 0 and L22 > 0:
+            print(f"[xfmr] k = {M/denom:.4f}, L_leak_ref = {(L11 - M*M/L22)*1e9:.2f} nH")
+        else:
+            print(f"[xfmr] k = N/A (L11={L11*1e9:.2f}nH L22={L22*1e9:.2f}nH M={M*1e9:.2f}nH)")
+        print(f"[xfmr] I_p={I_p:.4f} A, Z_load={Z_load}")
+        print(f"[xfmr] I_sec = {I_s.real:+.4f} + {I_s.imag:+.4f}j A")
+
+        # 4c) Final FEA with complex currents on both coils.
+        # With massive conductors, turn_J_peak stores signed current [A].
+        # Use the real part of I_s for the secondary drive (imaginary part is
+        # absorbed into the phase; for the loss / core-flux result the RMS is
+        # what matters and |I_s| captures it adequately at this level).
+        pri_pol = {r: (+1.0 if r.split("_")[1] == pri else 0.0) for r in turn_area_by_role}
+        final_case = _make_case(role_polarity_override=pri_pol)
+        # Overlay secondary drives: I_s is complex — use magnitude * sign direction
+        I_s_mag = abs(I_s)
+        for role in list(final_case.turn_J_peak):
+            wname = role.split("_")[1]
+            if wname == sec:
+                sign_body = -1.0 if role.endswith("_minus") else +1.0
+                final_case.turn_J_peak[role] = I_s_mag / max(turn_n_parallels.get(role, 1), 1) * sign_body
+
+        import shutil as _sh
+        final_dir = work_dir / "load_coupled"
+        final_dir.mkdir(exist_ok=True)
+        final_mesh = final_dir / "mesh"
+        if final_mesh.exists():
+            _sh.rmtree(final_mesh)
+        _sh.copytree(mesh_dir, final_mesh)
+        sif_final = final_dir / "case.sif"
+        ids_final = write_sif(final_case, sif_final)
+        run_elmer(final_dir)
+
+        # The "effective polarity" for postprocess must record which roles
+        # carried real and imag parts so compute_results can rebuild the correct
+        # hypothetical J when computing flux linkage. For the core-loss extract
+        # we really just want B² per element, which does not depend on this
+        # override — pass polarity that matches the applied drives (primary=1
+        # for flux integral makes sense since we're interested in B and core
+        # loss, not L_m from that run).
+        results_final = compute_results(
+            vtu_path=final_dir / "mesh" / "case_t0001.vtu",
+            core_props=core_props, wire_props=wire_props,
+            frequency=frequency, I_peak=I_peak,
+            body_name_to_tag=ids_final, temperature=temperature,
+            turn_polarity=pri_pol, turn_n_parallels=turn_n_parallels,
+        )
+        core_result = results_final
+        cu_result = results_final
+
+    # 6) Electrostatic: one solve per winding, +1 V on the active winding,
+    # all others grounded, cores and far-field grounded. From each solve,
+    # integrate the electric energy W_i over the domain, which gives the
+    # self-term C_ii = 2·W_i/V². Off-diagonals C_ij (i≠j) are obtained from
+    # an additional "pair" solve (primary + secondary both at +1 V) via
+    # C_ij = (W_sum - W_i - W_j)/V² — equivalent to the usual Maxwell
+    # capacitance formula. For a 2-winding case this takes 3 solves.
+    import shutil as _sh
+    from .postprocess import compute_c_stray
+    statelec_root = work_dir / "statelec"
+    statelec_root.mkdir(exist_ok=True)
+
+    # Discover winding names by peeking at the boundary name list.
+    all_windings = sorted({
+        name.split("_")[1]
+        for name in phys_to_boundary.keys()
+        if name.startswith("turn_") and name.endswith("_bnd") and len(name.split("_")) >= 4
+    })
+
+    def _run_one(active_set: list[str], sub: str) -> float:
+        subdir = statelec_root / sub
+        subdir.mkdir(exist_ok=True)
+        if not (subdir / "mesh").exists():
+            _sh.copytree(mesh_dir, subdir / "mesh")
+        se_sif = subdir / "statelec.sif"
+        # Multi-winding active set: write by setting the first winding in
+        # active_set as active; if more, post-process by manual SIF tweak.
+        if len(active_set) <= 1:
+            write_statelec_sif(
+                sif_path=se_sif,
+                physical_to_body=physical_to_body,
+                boundary_to_id=phys_to_boundary,
+                core_rel_eps=10.0,
+                active_winding=active_set[0] if active_set else None,
+            )
+        else:
+            # Multiple winnings at +1 V simultaneously — write once then
+            # patch each "Potential = Real 0.0" on the active set.
+            write_statelec_sif(
+                sif_path=se_sif,
+                physical_to_body=physical_to_body,
+                boundary_to_id=phys_to_boundary,
+                core_rel_eps=10.0,
+                active_winding=active_set[0],
+            )
+            text = se_sif.read_text()
+            for w in active_set[1:]:
+                needle = f'Name = "winding_{w}"'
+                pos = text.find(needle)
+                if pos < 0:
+                    continue
+                # Replace the following "Potential = Real 0.0" line with 1.0
+                end = text.find("End", pos)
+                block = text[pos:end]
+                new_block = block.replace(
+                    "Potential = Real 0.0", "Potential = Real 1.0"
+                )
+                text = text[:pos] + new_block + text[end:]
+            se_sif.write_text(text)
+        run_elmer(subdir, sif_name="statelec.sif")
+        return compute_c_stray(subdir / "mesh" / "statelec_t0001.vtu")
+
+    C_matrix: dict[str, dict[str, float]] | None = None
+    C_stray: float | None = None
+    try:
+        # 2·W_i per winding  (== C_ii · V², V=1)
+        W_self: dict[str, float] = {}
+        for w in all_windings:
+            W_self[w] = _run_one([w], f"self_{w}") / 2.0  # compute_c_stray returns 2·W, divide back
+        # Off-diagonals from pair solves
+        W_pair: dict[tuple[str, str], float] = {}
+        for i, wi in enumerate(all_windings):
+            for wj in all_windings[i + 1:]:
+                W_pair[(wi, wj)] = _run_one([wi, wj], f"pair_{wi}_{wj}") / 2.0
+        # Build matrix: C_ii = 2·W_i, C_ij = W_i + W_j − W_ij
+        C_matrix = {w: {u: 0.0 for u in all_windings} for w in all_windings}
+        for w in all_windings:
+            C_matrix[w][w] = 2.0 * W_self[w]
+        for (wi, wj), wp in W_pair.items():
+            C_off = W_self[wi] + W_self[wj] - wp
+            C_matrix[wi][wj] = C_off
+            C_matrix[wj][wi] = C_off
+        if C_matrix and all_windings:
+            C_stray = C_matrix[all_windings[0]][all_windings[0]]
+    except Exception as e:
+        print(f"[statelec] failed: {e}")
+
+    return _build_elmer_results(
+        L_m=L_m, L_leak=L_leak, cu_result=cu_result, core_result=core_result,
+        C_matrix=C_matrix, C_stray=C_stray, work_dir=work_dir, vtu_path=vtu_path,
+    )
+
+
+def _build_elmer_results(
+    L_m, L_leak, cu_result, core_result, C_matrix, C_stray, work_dir, vtu_path
+) -> "ElmerResults":
+    return ElmerResults(
+        L_m=L_m,
+        L_leak=L_leak,
+        P_cu=cu_result.P_cu,
+        P_core_iGSE=core_result.P_core_iGSE,
+        P_core_eddy=core_result.P_core_eddy,
+        B_peak_core=core_result.B_peak_core,
+        energy_method_L=core_result.energy_method_L,
+        C_stray=C_stray,
+        C_matrix=C_matrix,
+        raw_scalars_path=work_dir / "scalars.dat",
+        case_dir=work_dir,
+        vtu_path=vtu_path,
+    )
+
+
+def build_and_run_transient(
+    mesh_diag: MeshDiagnostics,
+    core_props: CoreProps,
+    wire_props: WireProps,
+    frequency: float,
+    turn_area_by_role: dict[str, float],
+    component_depth: float,
+    work_dir: Path,
+    temperature: float = 25.0,
+    turn_polarity_by_role: dict[str, float] | None = None,
+    turn_n_parallels_by_role: dict[str, int] | None = None,
+    waveform_by_winding: dict[str, list[float]] | None = None,
+    I_peak: float = 1.0,
+    n_periods: int = 2,
+    n_steps_per_period: int = 100,
+) -> ElmerResults:
+    """Transient MagnetoDynamics2D solve with time-varying current drive.
+
+    Args:
+        waveform_by_winding: winding_name -> list of I [A] sampled uniformly
+            over ONE period.  Length N determines time resolution within the
+            period (dt = T/N).  If None, a sinusoidal I_peak*sin(ωt) is used.
+        I_peak: peak current [A], used only when waveform_by_winding is None
+            for a sinusoidal drive.
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    mesh_dir = convert_gmsh_to_elmer(mesh_diag.msh_path, work_dir)
+    phys_to_body, phys_to_boundary = parse_elmer_mesh_bodies(mesh_dir)
+    physical_to_body: dict[str, list[int]] = {
+        name: [bid] for name, bid in phys_to_body.items()
+    }
+
+    turn_polarity = turn_polarity_by_role or {}
+    T = 1.0 / frequency
+    omega = 2.0 * math.pi * frequency
+
+    # Build time-varying J samples for each turn role
+    def _I_samples_for_winding(wname: str) -> list[float]:
+        if waveform_by_winding and wname in waveform_by_winding:
+            return waveform_by_winding[wname]
+        # Sinusoidal fallback
+        N = n_steps_per_period
+        return [I_peak * math.sin(omega * i * T / N) for i in range(N)]
+
+    turn_J_samples: dict[str, list[float]] = {}
+    for role, area in turn_area_by_role.items():
+        parts = role.split("_")
+        wname = parts[1] if len(parts) >= 2 else "w"
+        I_samples = _I_samples_for_winding(wname)
+        polarity = turn_polarity.get(role, 1.0)
+        sign = -1.0 if role.endswith("_minus") else 1.0
+        net_sign = polarity * sign
+        n_par = (turn_n_parallels_by_role or {}).get(role, 1)
+        # Each parallel strand carries I/n_par
+        J_samples = [net_sign * I / max(n_par, 1) / max(area, 1e-30) for I in I_samples]
+        turn_J_samples[role] = J_samples
+
+    sif_path = work_dir / "case.sif"
+    body_to_id = write_sif_transient(
+        sif_path=sif_path,
+        physical_to_body=physical_to_body,
+        core_props=core_props,
+        wire_props=wire_props,
+        frequency=frequency,
+        turn_J_samples=turn_J_samples,
+        n_periods=n_periods,
+        n_steps_per_period=n_steps_per_period,
+        _n_periods_total=n_periods,
+    )
+    print(f"[transient] SIF written: {sif_path}")
+    print(f"[transient] running {n_periods} periods × {n_steps_per_period} steps "
+          f"at f={frequency:.0f} Hz (dt={T/n_steps_per_period*1e6:.2f} µs)")
+    run_elmer(work_dir)
+
+    # Collect saved VTU files (only last period due to Output Intervals).
+    # Elmer writes VTUs to the working directory (where ELMERSOLVER_STARTINFO lives).
+    vtu_files = sorted(work_dir.glob("case_t*.vtu"))
+    if not vtu_files:
+        vtu_files = sorted(mesh_dir.glob("case_t*.vtu"))
+    # Keep only the last period's files
+    if len(vtu_files) > n_steps_per_period:
+        vtu_files = vtu_files[-n_steps_per_period:]
+    print(f"[transient] {len(vtu_files)} VTU timesteps (last period)")
+
+    # Reconstruct I(t) for the last (saved) period
+    # The saved period corresponds to warm-up period(s) having already run.
+    # Timestep 0 of the last period starts at t = (n_periods-1) * T.
+    # The waveform is periodic so the same I_samples applies.
+    winding0 = sorted({role.split("_")[1] for role in turn_area_by_role})[0]
+    I_samples_pri = _I_samples_for_winding(winding0)
+    # Tile to match n_steps_per_period (may differ from len(I_samples_pri))
+    Ns = len(I_samples_pri)
+    if Ns != n_steps_per_period:
+        import numpy as _np
+        I_of_t = _np.interp(
+            _np.arange(n_steps_per_period) / n_steps_per_period,
+            _np.arange(Ns) / Ns,
+            I_samples_pri,
+        ).tolist()
+    else:
+        I_of_t = I_samples_pri
+
+    from .postprocess import compute_results_transient, compute_c_stray
+    # Main transient (full waveform): used for P_cu and P_core.
+    results = compute_results_transient(
+        vtu_paths=vtu_files,
+        core_props=core_props,
+        wire_props=wire_props,
+        frequency=frequency,
+        I_peak=I_peak,
+        body_name_to_tag=body_to_id,
+        turn_n_parallels=turn_n_parallels_by_role,
+        temperature=temperature,
+        turn_polarity=turn_polarity,
+        I_of_t=I_of_t,
+    )
+
+    # L_m: run a short primary-only transient to get the open-circuit inductance.
+    # The combined-drive transient gives A_z = sum of all winding contributions,
+    # so extracting L_m from it would require knowing the mutual coupling terms.
+    # A 2-period primary-only solve avoids this ambiguity.
+    primary_winding = winding0
+    all_windings_local = sorted({role.split("_")[1] for role in turn_area_by_role})
+    if len(all_windings_local) >= 2:
+        import shutil as _sh2
+        lm_dir = work_dir / "lm_primary_only"
+        lm_dir.mkdir(exist_ok=True)
+        if not (lm_dir / "mesh").exists():
+            _sh2.copytree(mesh_dir, lm_dir / "mesh")
+        # J samples: primary gets sinusoidal I_peak, others get zero
+        lm_J_samples: dict[str, list[float]] = {}
+        for role, area in turn_area_by_role.items():
+            wname = role.split("_")[1] if len(role.split("_")) >= 2 else primary_winding
+            if wname == primary_winding:
+                sign = -1.0 if role.endswith("_minus") else 1.0
+                N = n_steps_per_period
+                lm_J_samples[role] = [sign * I_peak * math.sin(omega * i * T / N) / area for i in range(N)]
+            else:
+                lm_J_samples[role] = [0.0]
+        lm_sif = lm_dir / "case.sif"
+        lm_ids = write_sif_transient(
+            sif_path=lm_sif,
+            physical_to_body=physical_to_body,
+            core_props=core_props,
+            wire_props=wire_props,
+            frequency=frequency,
+            turn_J_samples=lm_J_samples,
+            n_periods=2,
+            n_steps_per_period=n_steps_per_period,
+            _n_periods_total=2,
+        )
+        print(f"[transient] L_m primary-only solve ...")
+        run_elmer(lm_dir)
+        lm_vtu_files = sorted(lm_dir.glob("case_t*.vtu"))
+        if not lm_vtu_files:
+            lm_vtu_files = sorted((lm_dir / "mesh").glob("case_t*.vtu"))
+        if len(lm_vtu_files) > n_steps_per_period:
+            lm_vtu_files = lm_vtu_files[-n_steps_per_period:]
+        lm_pol = {role: (1.0 if role.split("_")[1] == primary_winding else 0.0)
+                  for role in turn_area_by_role}
+        lm_I_of_t = [I_peak * math.sin(omega * i * T / n_steps_per_period) for i in range(n_steps_per_period)]
+        results_lm = compute_results_transient(
+            vtu_paths=lm_vtu_files,
+            core_props=core_props,
+            wire_props=wire_props,
+            frequency=frequency,
+            I_peak=I_peak,
+            body_name_to_tag=lm_ids,
+            temperature=temperature,
+            turn_polarity=lm_pol,
+            I_of_t=lm_I_of_t,
+            lm_polarity=lm_pol,
+            turn_n_parallels=turn_n_parallels_by_role,
+        )
+        L_m_value = results_lm.L_m
+        print(f"[transient] L_m (primary-only) = {L_m_value*1e9:.2f} nH")
+    else:
+        # Single winding: main solve is already primary-only
+        lm_pol = {role: 1.0 for role in turn_area_by_role}
+        L_m_value = compute_results_transient(
+            vtu_paths=vtu_files,
+            core_props=core_props,
+            wire_props=wire_props,
+            frequency=frequency,
+            I_peak=I_peak,
+            body_name_to_tag=body_to_id,
+            temperature=temperature,
+            turn_polarity=lm_pol,
+            I_of_t=I_of_t,
+            lm_polarity=lm_pol,
+            turn_n_parallels=turn_n_parallels_by_role,
+        ).L_m
+
+    # Electrostatic capacitance (same as harmonic pipeline)
+    import shutil as _sh
+    statelec_root = work_dir / "statelec"
+    statelec_root.mkdir(exist_ok=True)
+    all_windings = sorted({
+        name.split("_")[1]
+        for name in phys_to_boundary.keys()
+        if name.startswith("turn_") and name.endswith("_bnd") and len(name.split("_")) >= 4
+    })
+
+    def _run_one_elec(active_set: list[str], sub: str) -> float:
+        subdir = statelec_root / sub
+        subdir.mkdir(exist_ok=True)
+        if not (subdir / "mesh").exists():
+            _sh.copytree(mesh_dir, subdir / "mesh")
+        se_sif = subdir / "statelec.sif"
+        if len(active_set) <= 1:
+            write_statelec_sif(se_sif, physical_to_body, phys_to_boundary, 10.0,
+                               active_winding=active_set[0] if active_set else None)
+        else:
+            write_statelec_sif(se_sif, physical_to_body, phys_to_boundary, 10.0,
+                               active_winding=active_set[0])
+            text = se_sif.read_text()
+            for w in active_set[1:]:
+                needle = f'Name = "winding_{w}"'
+                pos = text.find(needle)
+                if pos < 0:
+                    continue
+                end = text.find("End", pos)
+                block = text[pos:end]
+                new_block = block.replace("Potential = Real 0.0", "Potential = Real 1.0")
+                text = text[:pos] + new_block + text[end:]
+            se_sif.write_text(text)
+        run_elmer(subdir, sif_name="statelec.sif")
+        return compute_c_stray(subdir / "mesh" / "statelec_t0001.vtu")
+
+    C_matrix: dict[str, dict[str, float]] | None = None
+    C_stray: float | None = None
+    try:
+        W_self: dict[str, float] = {}
+        for w in all_windings:
+            W_self[w] = _run_one_elec([w], f"self_{w}") / 2.0
+        W_pair: dict[tuple[str, str], float] = {}
+        for i, wi in enumerate(all_windings):
+            for wj in all_windings[i + 1:]:
+                W_pair[(wi, wj)] = _run_one_elec([wi, wj], f"pair_{wi}_{wj}") / 2.0
+        C_matrix = {w: {u: 0.0 for u in all_windings} for w in all_windings}
+        for w in all_windings:
+            C_matrix[w][w] = 2.0 * W_self[w]
+        for (wi, wj), wp in W_pair.items():
+            C_off = W_self[wi] + W_self[wj] - wp
+            C_matrix[wi][wj] = C_off
+            C_matrix[wj][wi] = C_off
+        if C_matrix and all_windings:
+            C_stray = C_matrix[all_windings[0]][all_windings[0]]
+    except Exception as e:
+        print(f"[statelec] failed: {e}")
+
+    L_leak = None  # transient does not yet separate leakage
+
+    return _build_elmer_results(
+        L_m=L_m_value, L_leak=L_leak, cu_result=results, core_result=results,
+        C_matrix=C_matrix, C_stray=C_stray,
+        work_dir=work_dir, vtu_path=vtu_files[-1] if vtu_files else work_dir / "case_t0001.vtu",
+    )

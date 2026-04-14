@@ -1,0 +1,517 @@
+"""Post-process an Elmer 2D axisymmetric harmonic solution to extract the
+five target quantities:
+
+    L_m         magnetizing inductance        [H]
+    L_leak      leakage inductance            [H]   (only if >= 2 windings)
+    P_cu        winding loss                  [W]
+    P_core      core loss via iGSE            [W]
+    P_core_eddy core eddy loss (fallback)     [W]
+
+Everything is done numerically from the per-node field data written by
+Elmer's MagnetoDynamicsCalcFields solver: the complex vector potential
+`potential re`/`potential im`, the complex flux density `magnetic flux
+density re`/`im`, and the mesh geometry.
+
+Integration strategy
+====================
+
+The mesh is 2D (r, z). For each triangle we compute its area and its
+centroid, then weight by 2*pi*r_centroid to get the axisymmetric volume
+integral:
+
+    ∫_V f dV  ≈  Σ_K A_K * 2π r_K * f_K
+
+Per-triangle field values are averaged from the 3 node values.
+"""
+from __future__ import annotations
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import meshio
+import numpy as np
+
+from .materials import CoreProps, WireProps
+
+
+MU0 = 4.0e-7 * math.pi
+
+
+@dataclass
+class SolveResults:
+    L_m: float
+    P_cu: float
+    P_core_iGSE: float
+    P_core_eddy: float
+    B_peak_core: float
+    energy_method_L: float
+
+
+def _triangles_and_centroids(mesh: meshio.Mesh):
+    pts = mesh.points[:, :2]  # (r, z)
+    tri_blocks = [cb for cb in mesh.cells if cb.type == "triangle"]
+    all_tris = np.concatenate([cb.data for cb in tri_blocks], axis=0)
+    # Physical tags for each triangle (one per element, same order as all_tris)
+    tag_blocks = mesh.cell_data_dict.get("GeometryIds", {}).get("triangle")
+    if tag_blocks is None:
+        tag_blocks = mesh.cell_data_dict.get("gmsh:physical", {}).get("triangle")
+    if isinstance(tag_blocks, list):
+        tags = np.concatenate(tag_blocks)
+    else:
+        tags = np.asarray(tag_blocks)
+
+    p0 = pts[all_tris[:, 0]]
+    p1 = pts[all_tris[:, 1]]
+    p2 = pts[all_tris[:, 2]]
+    # 2D triangle area
+    area = 0.5 * np.abs(
+        (p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1])
+        - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1])
+    )
+    centroid = (p0 + p1 + p2) / 3.0  # (r, z)
+    # Axisymmetric differential volume element: 2π r dA
+    dV = 2.0 * math.pi * centroid[:, 0] * area
+    return pts, all_tris, area, centroid, dV, tags
+
+
+def _per_triangle_node_mean(values: np.ndarray, tris: np.ndarray) -> np.ndarray:
+    """Average a nodal field onto triangles."""
+    return (values[tris[:, 0]] + values[tris[:, 1]] + values[tris[:, 2]]) / 3.0
+
+
+def compute_results(
+    vtu_path: Path,
+    core_props: CoreProps,
+    wire_props: WireProps,
+    frequency: float,
+    I_peak: float,
+    body_name_to_tag: dict[str, int],
+    temperature: float = 25.0,
+    turn_polarity: dict[str, float] | None = None,
+    turn_n_parallels: dict[str, int] | None = None,
+) -> SolveResults:
+    """Read the VTU and compute the target quantities.
+
+    Args:
+        body_name_to_tag: mapping Elmer body name -> integer body id (from
+            mesh.names). Used to identify which triangles belong to the core
+            vs the conductors vs air.
+    """
+    omega = 2.0 * math.pi * frequency
+    m = meshio.read(vtu_path)
+
+    pts, tris, area, centroid, dV, tags = _triangles_and_centroids(m)
+    r_c = centroid[:, 0]
+
+    # Nodal field data — support both old ("potential re") and new ("a re") naming
+    pd = {k.lower(): v for k, v in m.point_data.items()}
+    A_re = np.asarray(pd.get("a re", pd.get("potential re", np.zeros(len(pts))))).ravel()
+    A_im = np.asarray(pd.get("a im", pd.get("potential im", np.zeros(len(pts))))).ravel()
+
+    # B field: new bSolver exports "B re 1/2" and "B im 1/2"; old CalcFields uses
+    # "magnetic flux density re/im" as Nx2 arrays.
+    if "b re 1" in pd:
+        Br = np.stack([pd["b re 1"], pd.get("b re 2", np.zeros(len(pts)))], axis=1)
+        Bi = np.stack([pd["b im 1"], pd.get("b im 2", np.zeros(len(pts)))], axis=1)
+    else:
+        Br_raw = pd.get("magnetic flux density re", np.zeros((len(pts), 2)))
+        Bi_raw = pd.get("magnetic flux density im", np.zeros((len(pts), 2)))
+        Br = np.asarray(Br_raw)[:, :2]
+        Bi = np.asarray(Bi_raw)[:, :2]
+
+    A_re_t = _per_triangle_node_mean(A_re, tris)
+    A_im_t = _per_triangle_node_mean(A_im, tris)
+    Br_t = _per_triangle_node_mean(Br, tris)  # (N_tri, 2)
+    Bi_t = _per_triangle_node_mean(Bi, tris)
+    B_mag2 = Br_t[:, 0] ** 2 + Br_t[:, 1] ** 2 + Bi_t[:, 0] ** 2 + Bi_t[:, 1] ** 2
+
+    # Body masks
+    def body_mask(name: str) -> np.ndarray:
+        tag = body_name_to_tag.get(name)
+        if tag is None:
+            return np.zeros(len(tags), dtype=bool)
+        return tags == tag
+
+    core_names = [n for n in body_name_to_tag if n.startswith("core_")]
+    turn_names = [n for n in body_name_to_tag if n.startswith("turn_")]
+
+    core_mask = np.zeros(len(tags), dtype=bool)
+    for n in core_names:
+        core_mask |= body_mask(n)
+    turn_mask = np.zeros(len(tags), dtype=bool)
+    for n in turn_names:
+        turn_mask |= body_mask(n)
+
+    # ---- Inductance via flux-linkage method ----
+    # ψ = (1/A_c) Σ_k A_z_k dV_k  where dV_k = 2π r_k dA_k (axi volume element)
+    # L or M = ψ / I_peak, with turn_polarity selecting which turns contribute.
+    #
+    # When turn_polarity is provided:
+    #   - All turns with polarity=+1 are integrated (e.g. secondary for M, primary for L11)
+    #   - Turns with polarity=0 are excluded (e.g. primary when computing M)
+    # When turn_polarity is None: integrate all turns (polarity=+1 for all).
+    #
+    # This correctly handles M extraction: call with A from primary-only solve but
+    # polarity pointing at secondary turns → ψ_secondary / I_primary = M.
+    _pol = turn_polarity or {nm: 1.0 for nm in turn_names}
+    psi_re = 0.0
+    for nm in turn_names:
+        mk = body_mask(nm)
+        if not mk.any():
+            continue
+        pol = _pol.get(nm, 0.0)
+        if pol == 0.0:
+            continue
+        # Physical cross-section area: A_c = Σ dA_k = Σ dV_k / (2π r_k)
+        r_mk = r_c[mk]
+        A_c = float(np.sum(dV[mk] / (2.0 * math.pi * np.maximum(r_mk, 1e-12))))
+        if A_c < 1e-30:
+            continue
+        # Divide by n_par: for windings with N_par parallel strands, each body
+        # contributes 1/N_par of the electrical winding's flux linkage.
+        # Without this, the formula overcounts by N_par (treats parallel strands
+        # as if in series), giving k = sqrt(N_par) instead of the true value.
+        n_par = (turn_n_parallels or {}).get(nm, 1)
+        psi_re += pol * float(np.sum(A_re_t[mk] * dV[mk])) / A_c / max(n_par, 1)
+    L_m = abs(psi_re) / I_peak if I_peak > 0.0 else 0.0
+
+    # Energy method kept for diagnostic purposes only
+    mu_elem = np.where(core_mask, MU0 * core_props.mu_r_initial, MU0)
+    W_avg = float(np.sum(B_mag2 / (4.0 * mu_elem) * dV))
+    L_m_energy = 4.0 * W_avg / (I_peak ** 2)
+
+    # ---- Winding loss: integrate Joule Heating from FEM over conductor bodies ----
+    # With real σ in wire material and CircuitsAndDynamics imposing total current,
+    # Elmer computes the redistributed J (skin + proximity + fringing).
+    # Time-averaged P_cu = ∫ Joule_Heating dV  where Joule_Heating [W/m³] is the
+    # harmonic time average already computed by bSolver (= |J|²/(2σ) in harmonic).
+    JH_raw = pd.get("joule heating", pd.get("joule field", None))
+    if JH_raw is not None:
+        JH = np.asarray(JH_raw).ravel()
+    else:
+        JH = np.zeros(len(pts))
+    JH_t = _per_triangle_node_mean(JH, tris)
+    # P_cu: sum over all turn elements
+    P_cu = float((JH_t[turn_mask] * dV[turn_mask]).sum())
+    # P_core eddy: same field integrated over core elements
+    P_core_eddy = float((JH_t[core_mask] * dV[core_mask]).sum())
+
+    # ---- Peak B in core (for sanity, useful for iGSE check) ----
+    B_peak_core = float(np.sqrt(np.max(B_mag2[core_mask])) if core_mask.any() else 0.0)
+
+    # ---- iGSE core loss ----
+    # For a pure sinusoidal excitation, iGSE reduces analytically to the
+    # Steinmetz form P_vol = k · f^α · B_peak^β (see Venkatachalam 2002).
+    # We're running a single-harmonic solve here, so we apply that per-element
+    # with the *true* local peak of |B_vec(t)| over one period.
+    #
+    # For a 2-component harmonic vector B_vec(t) = Re(B̃·e^{jωt}) with
+    # B̃ = B_re + j·B_im (each component has its own complex phasor),
+    # |B_vec(t)|² = A·cos²(ωt) + B·sin²(ωt) - 2·C·sin(ωt)·cos(ωt)
+    # with A = |B_re|², B = |B_im|², C = B_re · B_im (vector dot product).
+    # The peak-over-t of |B_vec|² is
+    #     max = (A+B)/2 + sqrt(((A-B)/2)² + C²)
+    k = core_props.steinmetz_k
+    alpha = core_props.steinmetz_alpha
+    beta = core_props.steinmetz_beta
+    # MAS Steinmetz temperature correction: ct = ct2·T² − ct1·T + ct0
+    ct = (
+        core_props.steinmetz_ct2 * temperature ** 2
+        - core_props.steinmetz_ct1 * temperature
+        + core_props.steinmetz_ct0
+    )
+    ct = max(ct, 0.0)
+    # Use NODAL quadrature: evaluate p_vol(B) at each node of the triangle,
+    # then average. Since p_vol ∝ B^β with β > 2, evaluating at nodes (where
+    # B is sharper) and averaging is closer to ∫ B^β dA than B_avg^β.
+    A_n = Br[:, 0] ** 2 + Br[:, 1] ** 2
+    B_n = Bi[:, 0] ** 2 + Bi[:, 1] ** 2
+    C_n = Br[:, 0] * Bi[:, 0] + Br[:, 1] * Bi[:, 1]
+    half_sum_n = 0.5 * (A_n + B_n)
+    half_diff_n = 0.5 * (A_n - B_n)
+    R_n = np.sqrt(half_diff_n ** 2 + C_n ** 2)
+    B_peak_node = np.sqrt(np.clip(half_sum_n + R_n, 0.0, None))
+    p_node = ct * k * (frequency ** alpha) * (B_peak_node ** beta)
+    # Triangle-wise average of nodal p_vol
+    p_tri = (p_node[tris[:, 0]] + p_node[tris[:, 1]] + p_node[tris[:, 2]]) / 3.0
+    P_core_iGSE = float((p_tri[core_mask] * dV[core_mask]).sum())
+    B_peak_elem = np.sqrt(0.5 * (A_n[tris[:, 0]] + A_n[tris[:, 1]] + A_n[tris[:, 2]]) / 3.0 +
+                          0.5 * (B_n[tris[:, 0]] + B_n[tris[:, 1]] + B_n[tris[:, 2]]) / 3.0)  # informational only
+
+    return SolveResults(
+        L_m=float(L_m),
+        P_cu=P_cu,
+        P_core_iGSE=P_core_iGSE,
+        P_core_eddy=P_core_eddy,
+        B_peak_core=B_peak_core,
+        energy_method_L=float(L_m_energy),
+    )
+
+
+def compute_results_transient(
+    vtu_paths: list[Path],
+    core_props: "CoreProps",
+    wire_props: "WireProps",
+    frequency: float,
+    I_peak: float,
+    body_name_to_tag: dict[str, int],
+    temperature: float = 25.0,
+    turn_polarity: dict[str, float] | None = None,
+    I_of_t: list[float] | None = None,
+    lm_polarity: dict[str, float] | None = None,
+    turn_n_parallels: dict[str, int] | None = None,
+) -> SolveResults:
+    """Post-process a list of transient VTU files (one per saved timestep).
+
+    Args:
+        vtu_paths:  sorted list of VTU files covering exactly ONE period
+                    (the warm-up period should already be excluded).
+        I_of_t:     time-series of applied current [A] at each timestep.
+                    If None, a sinusoidal I_peak*sin(...) is reconstructed.
+    """
+    n = len(vtu_paths)
+    if n == 0:
+        raise ValueError("No VTU files provided")
+
+    dt = 1.0 / (frequency * n)  # step size ≈ T/n_steps
+    T = 1.0 / frequency
+
+    # ---------- Read all timesteps into arrays ----------
+    # First pass: get mesh topology (constant across steps)
+    m0 = meshio.read(vtu_paths[0])
+    pts, tris, area, centroid, dV, tags = _triangles_and_centroids(m0)
+    n_nodes = pts.shape[0]
+    n_tri = tris.shape[0]
+
+    # B[step, node, 2] and JH[step, node]
+    B_all = np.zeros((n, n_nodes, 2), dtype=np.float64)
+    JH_all = np.zeros((n, n_nodes), dtype=np.float64)
+    Az_all = np.zeros((n, n_nodes), dtype=np.float64)
+
+    for i, p in enumerate(vtu_paths):
+        mi = meshio.read(p)
+        B_field = mi.point_data.get("magnetic flux density")
+        if B_field is None:
+            B_field = mi.point_data.get("Magnetic Flux Density")
+        if B_field is not None:
+            B_all[i] = np.asarray(B_field)[:, :2]
+        JH = mi.point_data.get("joule heating")
+        if JH is None:
+            JH = mi.point_data.get("Joule Heating")
+        if JH is not None:
+            JH_all[i] = np.asarray(JH).ravel()
+        Az = mi.point_data.get("az")
+        if Az is None:
+            Az = mi.point_data.get("Az")
+        if Az is not None:
+            Az_all[i] = np.asarray(Az).ravel()
+
+    # ---------- Body masks ----------
+    def body_mask(name: str) -> np.ndarray:
+        tag = body_name_to_tag.get(name)
+        if tag is None:
+            return np.zeros(n_tri, dtype=bool)
+        return tags == tag
+
+    core_names = [nm for nm in body_name_to_tag if nm.startswith("core_")]
+    turn_names = [nm for nm in body_name_to_tag if nm.startswith("turn_")]
+
+    core_mask = np.zeros(n_tri, dtype=bool)
+    for nm in core_names:
+        core_mask |= body_mask(nm)
+    turn_mask = np.zeros(n_tri, dtype=bool)
+    for nm in turn_names:
+        turn_mask |= body_mask(nm)
+
+    r_c = centroid[:, 0]
+
+    # ---------- Current time-series ----------
+    if I_of_t is None:
+        # Reconstruct from sinusoidal assumption
+        t_arr = np.arange(n) * dt
+        I_of_t = (I_peak * np.sin(2.0 * math.pi * frequency * t_arr)).tolist()
+    I_arr = np.asarray(I_of_t)
+
+    # ---------- L_m: flux linkage at peak-current timestep ----------
+    peak_idx = int(np.argmax(np.abs(I_arr)))
+    I_at_peak = I_arr[peak_idx]
+    # For L_m, use lm_polarity if provided (e.g. primary-only=+1, rest=0).
+    # This ensures we integrate Az * J over the driven winding only, so the
+    # result is the open-circuit inductance of that winding — not leakage.
+    _lm_pol = lm_polarity if lm_polarity is not None else turn_polarity
+
+    if abs(I_at_peak) < 1e-30:
+        L_m = 0.0
+    else:
+        Az_peak = Az_all[peak_idx]  # nodal
+        Az_t_peak = (Az_peak[tris[:, 0]] + Az_peak[tris[:, 1]] + Az_peak[tris[:, 2]]) / 3.0
+        contrib = 0.0
+        for nm in turn_names:
+            mk = body_mask(nm)
+            if not mk.any():
+                continue
+            if _lm_pol is not None and nm in _lm_pol:
+                polarity = _lm_pol[nm]
+            else:
+                polarity = -1.0 if nm.endswith("_minus") else 1.0
+            if polarity == 0.0:
+                continue
+            n_par = (turn_n_parallels or {}).get(nm, 1)
+            turn_area_phys = dV[mk].sum() / (2.0 * math.pi * max(r_c[mk].mean(), 1e-12))
+            J0 = (abs(I_at_peak) / max(n_par, 1) / max(turn_area_phys, 1e-30)) * polarity
+            contrib += float((Az_t_peak[mk] * J0 * dV[mk]).sum())
+        L_m = abs(contrib) / (I_at_peak ** 2)
+
+    # ---------- P_cu: time-averaged Joule heating in turn regions ----------
+    # JH_all[step, node] already integrated by Elmer with real σ in wire
+    # (for stranded coil σ=0, we compute J²/σ analytically from imposed J(t))
+    # Since we use stranded coil (σ_wire=0 in SIF), Elmer's JH=0 in turns.
+    # We compute it analytically from the imposed current waveform.
+    P_cu_steps = np.zeros(n)
+    sigma_wire = wire_props.sigma
+    for nm in turn_names:
+        mk = body_mask(nm)
+        if not mk.any():
+            continue
+        n_par = (turn_n_parallels or {}).get(nm, 1)
+        turn_area_phys = dV[mk].sum() / (2.0 * math.pi * max(r_c[mk].mean(), 1e-12))
+        dV_turn = dV[mk].sum()
+        for step in range(n):
+            J0 = I_arr[step] / max(n_par, 1) / max(turn_area_phys, 1e-30)
+            P_cu_steps[step] += (J0 ** 2) / sigma_wire * dV_turn
+    P_cu = float(np.mean(P_cu_steps))
+
+    # ---------- Core eddy from Elmer JH (core has real σ) ----------
+    JH_t_all = (JH_all[:, tris[:, 0]] + JH_all[:, tris[:, 1]] + JH_all[:, tris[:, 2]]) / 3.0
+    P_core_eddy = float(np.mean(
+        np.einsum('st,t->s', JH_t_all[:, core_mask], dV[core_mask])
+    ))
+
+    # ---------- Peak B in core ----------
+    B_mag2_all = B_all[:, :, 0] ** 2 + B_all[:, :, 1] ** 2  # (n, n_nodes)
+    B_mag_tri = (
+        B_mag2_all[:, tris[:, 0]] + B_mag2_all[:, tris[:, 1]] + B_mag2_all[:, tris[:, 2]]
+    ) / 3.0  # (n, n_tri)
+    if core_mask.any():
+        B_peak_core = float(np.sqrt(np.max(B_mag_tri[:, core_mask])))
+    else:
+        B_peak_core = 0.0
+
+    # ---------- iGSE core loss from B(t) history ----------
+    # Per element (triangle), compute |B(t)| scalar from nodal means, then apply
+    # full iGSE: P_vol = (1/T) ∫ k_i |dB/dt|^α · ΔB^(β-α) dt
+    k = core_props.steinmetz_k
+    alpha = core_props.steinmetz_alpha
+    beta = core_props.steinmetz_beta
+    ct = (
+        core_props.steinmetz_ct2 * temperature ** 2
+        - core_props.steinmetz_ct1 * temperature
+        + core_props.steinmetz_ct0
+    )
+    ct = max(ct, 0.0)
+
+    # Compute k_i from Steinmetz k (Venkatachalam 2002, eq. 9):
+    #   k_i = k / (2^β · π^(α-1) · ∫₀^π |sin θ|^α dθ)
+    # This guarantees that for sinusoidal B(t)=B_pk·sin(ωt), iGSE reduces
+    # exactly to the Steinmetz formula k · f^α · B_pk^β.
+    # The integral ∫₀^π (sin θ)^α dθ = sqrt(π) · Γ((α+1)/2) / Γ((α/2+1))
+    try:
+        from scipy.special import gamma as _gamma
+        _integral_sin = math.sqrt(math.pi) * _gamma((alpha + 1) / 2) / _gamma(alpha / 2 + 1)
+    except ImportError:
+        _integral_sin = math.sqrt(math.pi) * math.gamma((alpha + 1) / 2) / math.gamma(alpha / 2 + 1)
+    k_i = k / (2.0 ** beta * math.pi ** (alpha - 1) * _integral_sin)
+    # Temperature correction applies to k_i the same way as k
+    k_i_T = k_i * ct
+
+    core_tri_idx = np.where(core_mask)[0]  # indices of core triangles
+    if core_tri_idx.size > 0:
+        # B(t) scalar per element: average nodal |B| magnitudes
+        # B_all[step, node, 2] -> B_mag2_all[step, node]
+        # Triangle mean: B_mag_t[step, tri]
+        B_mag_t_core = np.sqrt(np.maximum(B_mag_tri[:, core_tri_idx], 0.0))  # (n, n_core_tri)
+
+        # ΔB per element (peak-to-peak swing / 2 for iGSE)
+        B_max_e = np.max(B_mag_t_core, axis=0)
+        B_min_e = np.min(B_mag_t_core, axis=0)
+        delta_B = B_max_e - B_min_e  # (n_core_tri,)
+
+        # dB/dt via central differences (periodic wrap)
+        B_next = np.roll(B_mag_t_core, -1, axis=0)
+        B_prev = np.roll(B_mag_t_core, +1, axis=0)
+        dBdt = (B_next - B_prev) / (2.0 * dt)  # (n, n_core_tri)
+
+        # iGSE integrand: k_i_T * |dB/dt|^α * ΔB^(β-α) * dt, summed over time
+        delta_B_safe = np.maximum(delta_B, 1e-20)[np.newaxis, :]
+        integrand = k_i_T * (np.abs(dBdt) ** alpha) * (delta_B_safe ** (beta - alpha))
+        # Time average: (1/T) Σ integrand[step] * dt = mean(integrand)
+        P_vol_per_tri = np.mean(integrand, axis=0)  # (n_core_tri,)
+
+        # Volume-weighted sum
+        P_core_iGSE = float(np.dot(P_vol_per_tri, dV[core_tri_idx]))
+    else:
+        P_core_iGSE = 0.0
+
+    # Energy-based L (at peak timestep, for sanity)
+    mu_elem = np.where(core_mask, MU0 * core_props.mu_r_initial, MU0)
+    B_peak_t = B_mag_tri[peak_idx]  # (n_tri,)
+    W_mag = float(np.sum(B_peak_t / (2.0 * mu_elem) * dV))
+    L_m_energy = 2.0 * W_mag / max(I_at_peak ** 2, 1e-30)
+
+    return SolveResults(
+        L_m=float(L_m),
+        P_cu=P_cu,
+        P_core_iGSE=P_core_iGSE,
+        P_core_eddy=P_core_eddy,
+        B_peak_core=B_peak_core,
+        energy_method_L=float(L_m_energy),
+    )
+
+
+EPS0 = 8.8541878128e-12
+
+
+def parse_capacitance_matrix(
+    elmer_stdout: str, winding_order: list[str]
+) -> dict[str, dict[str, float]]:
+    """Parse the Maxwell capacitance matrix that Elmer's StatElecSolver prints
+    via `FinalizeLumpedMatrix` lines when Constraint Modes Lumped = True.
+
+    Each line looks like:
+        FinalizeLumpedMatrix:   i  j  <value>
+    with i, j integer 1-based indices and value in F (Permittivity Of Vacuum
+    default). Only the upper triangle is printed when Constraint Modes Matrix
+    Symmetric = True; mirror it to the lower triangle.
+    """
+    import re as _re
+    n = len(winding_order)
+    C = np.zeros((n, n), dtype=float)
+    pattern = _re.compile(
+        r"FinalizeLumpedMatrix:\s+(\d+)\s+(\d+)\s+([-+\deE.]+)"
+    )
+    for match in pattern.finditer(elmer_stdout):
+        i = int(match.group(1)) - 1
+        j = int(match.group(2)) - 1
+        val = float(match.group(3))
+        if i < n and j < n:
+            C[i, j] = val
+            C[j, i] = val
+    out: dict[str, dict[str, float]] = {}
+    for i, wi in enumerate(winding_order):
+        out[wi] = {wj: float(C[i, j]) for j, wj in enumerate(winding_order)}
+    return out
+
+
+def compute_c_stray(vtu_path: Path) -> float:
+    """C_stray = 2·W_e/V² with V=1 V set in the SIF.
+
+    Uses Elmer's `electric energy density` nodal field (= (ε/2)|E|² with
+    the per-body ε already applied), integrated in the axisymmetric volume.
+    """
+    m = meshio.read(vtu_path)
+    pts, tris, area, centroid, dV, _ = _triangles_and_centroids(m)
+    w = np.asarray(m.point_data["electric energy density"]).ravel()
+    w_t = (w[tris[:, 0]] + w[tris[:, 1]] + w[tris[:, 2]]) / 3.0
+    W_e = float(np.sum(w_t * dV))
+    V = 1.0
+    return 2.0 * W_e / V ** 2
