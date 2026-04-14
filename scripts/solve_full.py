@@ -35,6 +35,12 @@ def main() -> None:
         raw_mas = json.load(f)
     topology = raw_mas.get("inputs", {}).get("designRequirements", {}).get("topology", "")
 
+    # Check whether voltage signals are real (present in raw MAS) or synthesized
+    # by PyOM.process_inputs.  Synthetic voltages must not be used for the
+    # magnetizing-current calculation because they are inconsistent with L_m.
+    raw_excs = raw_mas.get("inputs", {}).get("operatingPoints", [{}])[0].get("excitationsPerWinding", [])
+    has_raw_voltage = bool(raw_excs and "voltage" in raw_excs[0])
+
     mas = load_mas(mas_path)
 
     if is_planar(mas):
@@ -273,7 +279,7 @@ def main() -> None:
             component_depth=core_bbox_z_span,
             work_dir=work_dir,
             temperature=temperature,
-            V_primary_peak=V_primary_peak,
+            V_primary_peak=V_primary_peak if has_raw_voltage else None,
             Z_load=Z_load,
             topology=topology,
         )

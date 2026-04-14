@@ -125,6 +125,14 @@ def build_and_run(
     vtu_path = work_dir / "case_t0001.vtu"
     if not vtu_path.exists():
         vtu_path = mesh_dir / "case_t0001.vtu"
+    # For flybacks the main solve already zeros secondary currents; when
+    # computing L_m we must also zero their polarity so compute_results
+    # doesn't subtract secondary flux linkage from the primary.
+    main_turn_polarity = turn_polarity_by_role.copy()
+    if is_flyback and len(turn_windings) >= 1:
+        for role in list(main_turn_polarity):
+            if role.split("_")[1] != turn_windings[0]:
+                main_turn_polarity[role] = 0.0
     results = compute_results(
         vtu_path=vtu_path,
         core_props=core_props,
@@ -133,7 +141,7 @@ def build_and_run(
         I_peak=I_peak,
         body_name_to_tag=phys_to_body,
         temperature=temperature,
-        turn_polarity=turn_polarity_by_role,
+        turn_polarity=main_turn_polarity,
         turn_n_parallels=turn_n_parallels,
     )
 
@@ -287,17 +295,23 @@ def build_and_run(
         if V_primary_peak is not None and L11 > 0:
             omega = 2.0 * math.pi * frequency
             I_mag = V_primary_peak / (omega * L11)
-            vtu_mag, _ = _run_case(override_pri, "mag_only", I_drive=I_mag)
-            results_mag = compute_results(
-                vtu_path=vtu_mag, core_props=core_props, wire_props=wire_props,
-                frequency=frequency, I_peak=I_mag,
-                body_name_to_tag=phys_to_body, temperature=temperature,
-                turn_polarity=override_pri, turn_n_parallels=turn_n_parallels,
-            )
-            core_result = results_mag
-            print(f"[xfmr] Magnetizing solve: I_mag={I_mag:.4f} A, "
-                  f"B_peak={results_mag.B_peak_core*1e3:.2f} mT, "
-                  f"P_core={results_mag.P_core_iGSE*1e6:.1f} µW")
+            # Guard against inconsistent voltage data (e.g. CMCs or current
+            # transformers where the provided V is incompatible with L_m).
+            if 0.001 * I_peak <= I_mag <= 50.0 * I_peak:
+                vtu_mag, _ = _run_case(override_pri, "mag_only", I_drive=I_mag)
+                results_mag = compute_results(
+                    vtu_path=vtu_mag, core_props=core_props, wire_props=wire_props,
+                    frequency=frequency, I_peak=I_mag,
+                    body_name_to_tag=phys_to_body, temperature=temperature,
+                    turn_polarity=override_pri, turn_n_parallels=turn_n_parallels,
+                )
+                core_result = results_mag
+                print(f"[xfmr] Magnetizing solve: I_mag={I_mag:.4f} A, "
+                      f"B_peak={results_mag.B_peak_core*1e3:.2f} mT, "
+                      f"P_core={results_mag.P_core_iGSE*1e6:.1f} µW")
+            else:
+                print(f"[xfmr] Skipping magnetizing solve: I_mag={I_mag:.3f} A is "
+                      f"inconsistent with I_peak={I_peak:.3f} A")
 
     # 6) Electrostatic: one solve per winding, +1 V on the active winding,
     # all others grounded, cores and far-field grounded. From each solve,
