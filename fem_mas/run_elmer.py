@@ -59,6 +59,7 @@ def build_and_run(
     turn_n_parallels_by_role: dict[str, int] | None = None,
     V_primary_peak: float | None = None,
     Z_load: complex | float | None = None,
+    topology: str | None = None,
 ) -> ElmerResults:
     work_dir.mkdir(parents=True, exist_ok=True)
     # 1) Convert gmsh mesh to Elmer
@@ -74,6 +75,11 @@ def build_and_run(
     turn_polarity_by_role = turn_polarity_by_role or {}
     turn_n_parallels = turn_n_parallels_by_role or {}
 
+    turn_windings = sorted({
+        role.split("_")[1] for role in turn_area_by_role.keys()
+    })
+    is_flyback = (topology or "").lower() == "flyback"
+
     def _make_case(role_polarity_override: dict[str, float] | None):
         # turn_J_peak now stores signed current [A] per body (not current density)
         turn_I: dict[str, float] = {}
@@ -83,6 +89,12 @@ def build_and_run(
                 polarity = role_polarity_override.get(role, 0.0)
             else:
                 polarity = turn_polarity_by_role.get(role, 1.0)
+            # Flybacks are single-ended inductors in disguise: primary and
+            # secondary currents never overlap in time, so the core flux is set
+            # by the magnetizing current (primary only in this approximation).
+            if is_flyback and len(turn_windings) >= 1:
+                if role.split("_")[1] != turn_windings[0]:
+                    polarity = 0.0
             n_par = turn_n_parallels.get(role, 1)
             # _plus bodies carry +I/n_par, _minus carry -I/n_par
             sign = +1.0 if role.endswith("_plus") else -1.0
@@ -118,7 +130,7 @@ def build_and_run(
         wire_props=wire_props,
         frequency=frequency,
         I_peak=I_peak,
-        body_name_to_tag=sif_body_ids,
+        body_name_to_tag=phys_to_body,
         temperature=temperature,
         turn_polarity=turn_polarity_by_role,
         turn_n_parallels=turn_n_parallels,
@@ -130,14 +142,11 @@ def build_and_run(
     # for the true complex secondary current under the user-specified load
     # impedance, and run ONE final FEA with complex current densities on
     # both coils. The final solve captures the real load-coupled core flux.
-    turn_windings = sorted({
-        role.split("_")[1] for role in turn_area_by_role.keys()
-    })
     L_leak = None
     L_m = results.L_m
     core_result = results
     cu_result = results
-    if len(turn_windings) >= 2:
+    if len(turn_windings) >= 2 and not is_flyback:
         L_leak = results.L_m  # balanced-OP run ≈ leakage
 
         pri = turn_windings[0]
@@ -171,26 +180,30 @@ def build_and_run(
         results_pri = compute_results(
             vtu_path=vtu_pri, core_props=core_props, wire_props=wire_props,
             frequency=frequency, I_peak=I_peak,
-            body_name_to_tag=ids_pri, temperature=temperature,
+            body_name_to_tag=phys_to_body, temperature=temperature,
             turn_polarity=override_pri, turn_n_parallels=turn_n_parallels,
         )
         results_M = compute_results(
             vtu_path=vtu_pri, core_props=core_props, wire_props=wire_props,
             frequency=frequency, I_peak=I_peak,
-            body_name_to_tag=ids_pri, temperature=temperature,
+            body_name_to_tag=phys_to_body, temperature=temperature,
             turn_polarity=override_sec,  # integrate A_pri over secondary region
             turn_n_parallels=turn_n_parallels,
         )
         results_sec = compute_results(
             vtu_path=vtu_sec, core_props=core_props, wire_props=wire_props,
             frequency=frequency, I_peak=I_peak,
-            body_name_to_tag=ids_sec, temperature=temperature,
+            body_name_to_tag=phys_to_body, temperature=temperature,
             turn_polarity=override_sec, turn_n_parallels=turn_n_parallels,
         )
         L11 = results_pri.L_m
         L22 = results_sec.L_m
         M = results_M.L_m
         L_m = L11
+        if L22 > 0:
+            L_leak = L11 - M * M / L22
+        else:
+            L_leak = None
 
         # Resolve the load impedance. Default: if Z_load not provided, fall
         # back to the MAS voltage/current ratio on secondary.
@@ -233,7 +246,8 @@ def build_and_run(
             wname = role.split("_")[1]
             if wname == sec:
                 sign_body = -1.0 if role.endswith("_minus") else +1.0
-                final_case.turn_J_peak[role] = I_s_mag / max(turn_n_parallels.get(role, 1), 1) * sign_body
+                sec_pol = turn_polarity_by_role.get(role, -1.0)
+                final_case.turn_J_peak[role] = I_s_mag / max(turn_n_parallels.get(role, 1), 1) * sec_pol * sign_body
 
         import shutil as _sh
         final_dir = work_dir / "load_coupled"
@@ -257,7 +271,7 @@ def build_and_run(
             vtu_path=final_dir / "mesh" / "case_t0001.vtu",
             core_props=core_props, wire_props=wire_props,
             frequency=frequency, I_peak=I_peak,
-            body_name_to_tag=ids_final, temperature=temperature,
+            body_name_to_tag=phys_to_body, temperature=temperature,
             turn_polarity=pri_pol, turn_n_parallels=turn_n_parallels,
         )
         core_result = results_final
@@ -485,7 +499,7 @@ def build_and_run_transient(
         wire_props=wire_props,
         frequency=frequency,
         I_peak=I_peak,
-        body_name_to_tag=body_to_id,
+        body_name_to_tag=phys_to_body,
         turn_n_parallels=turn_n_parallels_by_role,
         temperature=temperature,
         turn_polarity=turn_polarity,
@@ -542,7 +556,7 @@ def build_and_run_transient(
             wire_props=wire_props,
             frequency=frequency,
             I_peak=I_peak,
-            body_name_to_tag=lm_ids,
+            body_name_to_tag=phys_to_body,
             temperature=temperature,
             turn_polarity=lm_pol,
             I_of_t=lm_I_of_t,
@@ -560,7 +574,7 @@ def build_and_run_transient(
             wire_props=wire_props,
             frequency=frequency,
             I_peak=I_peak,
-            body_name_to_tag=body_to_id,
+            body_name_to_tag=phys_to_body,
             temperature=temperature,
             turn_polarity=lm_pol,
             I_of_t=I_of_t,

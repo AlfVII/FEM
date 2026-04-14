@@ -29,6 +29,12 @@ def main() -> None:
     args = parser.parse_args()
     mas_path = Path(args.mas)
     print(f"[solve] MAS = {mas_path}")
+
+    # Read topology from raw MAS; PyOM.process_inputs may reclassify it.
+    with open(mas_path) as f:
+        raw_mas = json.load(f)
+    topology = raw_mas.get("inputs", {}).get("designRequirements", {}).get("topology", "")
+
     mas = load_mas(mas_path)
 
     if is_planar(mas):
@@ -255,6 +261,7 @@ def main() -> None:
             temperature=temperature,
             V_primary_peak=V_primary_peak,
             Z_load=Z_load,
+            topology=topology,
         )
         # Compose total P_cu: FEA result (AC-only) + I_DC² × R_DC
         # For N parallel strands R_total = R_single / N.

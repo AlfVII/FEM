@@ -61,6 +61,9 @@ def load_mas(path: str | os.PathLike) -> dict[str, Any]:
     # PyMKF requires "outputs" to be present even if empty
     if "outputs" not in raw:
         raw["outputs"] = []
+    # Let PyOM process inputs first: it calculates harmonics, waveform RMS,
+    # and fills in missing derived quantities (e.g. voltage from current).
+    raw["inputs"] = PyOM.process_inputs(raw["inputs"])
     # Second arg is "simulate" (bool) in PyOpenMagnetics >= 1.3.6.
     # We skip the internal simulation (False) since FEM does its own solve.
     def _try_autocomplete(data):

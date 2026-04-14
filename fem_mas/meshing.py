@@ -349,13 +349,16 @@ def build_mesh(
         # PNG render
         png_path = output_dir / f"{base_name}.png"
         try:
-            gmsh.option.setNumber("General.GraphicsWidth", 1600)
-            gmsh.option.setNumber("General.GraphicsHeight", 1200)
-            gmsh.option.setNumber("Mesh.SurfaceFaces", 1)
-            gmsh.option.setNumber("Mesh.ColorCarousel", 2)
-            gmsh.fltk.initialize()
-            gmsh.write(str(png_path))
-            gmsh.fltk.finalize()
+            if os.environ.get("FEM_NO_PNG"):
+                png_path = None
+            else:
+                gmsh.option.setNumber("General.GraphicsWidth", 1600)
+                gmsh.option.setNumber("General.GraphicsHeight", 1200)
+                gmsh.option.setNumber("Mesh.SurfaceFaces", 1)
+                gmsh.option.setNumber("Mesh.ColorCarousel", 2)
+                gmsh.fltk.initialize()
+                gmsh.write(str(png_path))
+                gmsh.fltk.finalize()
         except Exception as e:
             print(f"[warn] PNG render failed: {e}")
             png_path = None

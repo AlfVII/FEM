@@ -91,16 +91,20 @@ except Exception as e:
     res["L_m"] = None
 
 # Leakage inductance (needs winding index as int)
+# For multi-winding transformers, PyOM returns a list per winding.
+# The self-term (index 0) is 0; the mutual leakage is in the other entries.
+# We pick the maximum non-zero value as the representative leakage.
 try:
-    ll = PyOM.calculate_leakage_inductance(mag, freq, 0)
-    per_winding = ll.get("leakageInductancePerWinding", [])
-    if per_winding:
-        lv = per_winding[0]
-        if isinstance(lv, dict):
-            lv = lv.get("nominal")
-        res["L_leak"] = float(lv) * 1e9 if lv is not None else None
-    else:
-        res["L_leak"] = None
+    n_windings = len(mag["coil"].get("functionalDescription", []))
+    best_leak = None
+    for widx in range(n_windings):
+        ll = PyOM.calculate_leakage_inductance(mag, freq, widx)
+        for item in ll.get("leakageInductancePerWinding", []):
+            lv = item.get("nominal") if isinstance(item, dict) else item
+            if lv is not None and float(lv) > 0:
+                if best_leak is None or float(lv) > best_leak:
+                    best_leak = float(lv)
+    res["L_leak"] = best_leak * 1e9 if best_leak is not None else None
 except Exception as e:
     res["L_leak"] = None
 
@@ -113,76 +117,11 @@ try:
 except Exception as e:
     res["P_core"] = None
 
-# Winding losses: estimate from DC resistance + RMS current per winding
-# (full winding_losses requires processed coil geometry which needs bobbin)
+# Winding losses: use PyOM's full analytical model (supports round, planar, litz, etc.)
 try:
-    total_p_cu = 0.0
-    coil_fds = mag["coil"]["functionalDescription"]
-    for i, fd in enumerate(coil_fds):
-        wire_name = fd.get("wire", "")
-        n_turns = int(fd.get("numberTurns", 1))
-        n_par = int(fd.get("numberParallels", 1))
-        try:
-            wire_data = PyOM.find_wire_by_name(wire_name)
-        except Exception:
-            wire_data = wire_name
-        r_per_m = PyOM.calculate_dc_resistance_per_meter(wire_data, temperature)
-
-        # Get mean turn length from core shape (approximate: use winding window + core limb)
-        try:
-            shape_data = PyOM.get_shape_data(mag["core"]["functionalDescription"]["shape"])
-            dims = shape_data.get("dimensions", {})
-            # MLT ≈ pi * (D + window_height) / 2 ... use simpler: pi * mean_of_core_limb_diameter
-            d = dims.get("D", {}).get("maximum") or dims.get("D", {}).get("minimum")
-            e = dims.get("E", {}).get("maximum") or dims.get("E", {}).get("minimum")
-            if d and e:
-                mlt = math.pi * (d + e) / 2.0
-            elif d:
-                mlt = math.pi * d
-            else:
-                mlt = 0.05  # fallback 5cm
-        except Exception:
-            mlt = 0.05
-
-        total_turn_length = n_turns * mlt / n_par
-        r_winding = r_per_m * total_turn_length
-
-        # RMS current from processed excitation
-        if i < len(op["excitationsPerWinding"]):
-            exc = op["excitationsPerWinding"][i]
-        else:
-            exc = op["excitationsPerWinding"][0]
-        proc = exc.get("current", {}).get("processed", {})
-        i_rms = None
-        if proc:
-            label = proc.get("label", "")
-            pk2pk = float(proc.get("peakToPeak", 0.0))
-            offset = float(proc.get("offset", 0.0))
-            dc = float(proc.get("dutyCycle", 0.5))
-            if label in ("Triangular", "Triangular_DC"):
-                i_ac_rms = (pk2pk / 2.0) / math.sqrt(3)
-                i_rms = math.sqrt(i_ac_rms**2 + offset**2)
-            elif label in ("Rectangular", "Square"):
-                i_ac_rms = pk2pk / 2.0
-                i_rms = math.sqrt(i_ac_rms**2 + offset**2)
-            elif label == "Sinusoidal":
-                i_ac_rms = (pk2pk / 2.0) / math.sqrt(2)
-                i_rms = math.sqrt(i_ac_rms**2 + offset**2)
-            else:
-                i_rms = offset + pk2pk / (2.0 * math.sqrt(2))
-        else:
-            # waveform data
-            wf = exc.get("current", {}).get("waveform", {})
-            data = wf.get("data", [])
-            if data:
-                i_rms = math.sqrt(sum(v**2 for v in data) / len(data))
-            else:
-                i_rms = 1.0
-
-        if i_rms is not None:
-            total_p_cu += i_rms**2 * r_winding
-
-    res["P_cu"] = total_p_cu * 1e6  # W -> µW
+    wl = PyOM.calculate_winding_losses(mag, op, temperature)
+    val = wl.get("windingLosses")
+    res["P_cu"] = float(val) * 1e6 if val is not None else None
 except Exception as e:
     res["P_cu"] = None
 

@@ -37,6 +37,29 @@ from .materials import CoreProps, WireProps
 MU0 = 4.0e-7 * math.pi
 
 
+def _read_elmer_body_ids(elements_file: Path, n_tris: int) -> np.ndarray:
+    """Read body IDs for triangles from Elmer mesh.elements file.
+
+    mesh.elements format (no header for 2D):
+        <elem_idx> <body_id> <elem_type> <node1> <node2> <node3> ...
+    elem_type 303 = triangle.  We return one body_id per triangle.
+    """
+    tags: list[int] = []
+    with elements_file.open() as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            if parts[2] != "303":
+                continue
+            tags.append(int(parts[1]))
+    if len(tags) != n_tris:
+        raise RuntimeError(
+            f"mesh.elements has {len(tags)} triangles but VTU has {n_tris}"
+        )
+    return np.asarray(tags, dtype=int)
+
+
 @dataclass
 class SolveResults:
     L_m: float
@@ -100,8 +123,16 @@ def compute_results(
     omega = 2.0 * math.pi * frequency
     m = meshio.read(vtu_path)
 
-    pts, tris, area, centroid, dV, tags = _triangles_and_centroids(m)
+    pts, tris, area, centroid, dV, _ = _triangles_and_centroids(m)
     r_c = centroid[:, 0]
+
+    # Read true body IDs from the Elmer mesh.elements file.  Elmer's VTU
+    # GeometryIds cannot be trusted because ResultOutput may reorder them.
+    # The i-th triangle in the VTU corresponds to the i-th 303 element in
+    # mesh.elements (Elmer preserves element order when writing VTU).
+    mesh_dir = vtu_path.parent
+    elements_file = mesh_dir / "mesh.elements"
+    tags = _read_elmer_body_ids(elements_file, len(tris))
 
     # Nodal field data — support both old ("potential re") and new ("a re") naming
     pd = {k.lower(): v for k, v in m.point_data.items()}
@@ -279,9 +310,14 @@ def compute_results_transient(
     # ---------- Read all timesteps into arrays ----------
     # First pass: get mesh topology (constant across steps)
     m0 = meshio.read(vtu_paths[0])
-    pts, tris, area, centroid, dV, tags = _triangles_and_centroids(m0)
+    pts, tris, area, centroid, dV, _ = _triangles_and_centroids(m0)
     n_nodes = pts.shape[0]
     n_tri = tris.shape[0]
+
+    # Read true body IDs from Elmer mesh.elements (VTU GeometryIds are unreliable)
+    mesh_dir = vtu_paths[0].parent
+    elements_file = mesh_dir / "mesh.elements"
+    tags = _read_elmer_body_ids(elements_file, n_tri)
 
     # B[step, node, 2] and JH[step, node]
     B_all = np.zeros((n, n_nodes, 2), dtype=np.float64)

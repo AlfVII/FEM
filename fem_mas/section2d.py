@@ -60,7 +60,18 @@ def _clip_face_half_plane(face: cq.Face, half_size: float = 1.0) -> list[cq.Face
 def section_solids_xy(solids: list[TaggedSolid], axisymmetric: bool = True) -> list[TaggedFace]:
     out: list[TaggedFace] = []
     for ts in solids:
-        wp_sec = cq.Workplane("XY").add(ts.workplane.val()).section(0)
+        val = ts.workplane.val()
+        # MVB sometimes returns a generic cq.Shape wrapper rather than a Solid/Compound.
+        # CadQuery's findSolid() only recognizes Solid and Compound, so we must unwrap.
+        if isinstance(val, (cq.Solid, cq.Compound)):
+            wp_sec = cq.Workplane("XY").add(val).section(0)
+        elif isinstance(val, cq.Shape):
+            inner_solids = val.Solids()
+            if not inner_solids:
+                continue
+            wp_sec = cq.Workplane("XY").add(inner_solids).section(0)
+        else:
+            wp_sec = cq.Workplane("XY").add(val).section(0)
         faces: list[cq.Face] = []
         for obj in wp_sec.vals():
             if isinstance(obj, cq.Compound):
