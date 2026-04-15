@@ -47,32 +47,15 @@ These must exist at the absolute paths hard-coded in source:
 
 ## Hard-won quirks
 
-### 1. Planar transformers are fundamentally wrong in the current 2D axisymmetric pipeline
-`is_planar(mas)` returns `True` when any winding has `wire.type == "planar"`. The solver emits a warning and proceeds, but the results are not just inaccurate — they are physically meaningless for planar ER cores:
-
-- **Wrong symmetry axis**: Planar turns from MVB are concentric square washers around the **y-axis**, stacked in y. The code sections at **z=0** and assumes revolution around **z** (r=x). The axisymmetric volume integrals `2πr dA` are therefore nonsense for planar geometry.
-- **Wrong window material**: For planar ER cores, MVB returns core solids that span the full bounding box **including the winding window**. The window region is therefore meshed as ferrite instead of FR4/air, which explains the absurdly high `B_peak` (~900+ mT for 3C94 in example 09).
-
-A proper fix requires either full 3D FEM or a 2D Cartesian MagnetoDynamics2D solve with y-axis symmetry and explicit FR4 regions.
-
-### 2. Mesh classification: area-order priority + `out_map` tracking in `meshing.py`
+### 1. Mesh classification: area-order priority + `out_map` tracking in `meshing.py`
 After `gmsh.model.occ.fragment()`, a turn face inside a core window appears in **both** the core's and the turn's `out_map` entries. The code assigns tags by processing imported surfaces in **descending face-area order** (cores first, turns last) so small specific faces overwrite large enclosing ones. Reverting this order causes massive misclassification (e.g. 4427 triangles tagged as a single turn).
 
 The old polygon-based centroid lookup was removed because it failed when outer wires had unexpected winding order (CW vs CCW). The current implementation relies entirely on `out_map` from `gmsh.model.occ.fragment()`.
 
-### 3. Post-process reads body IDs from `mesh.elements`, not the VTU
-`postprocess.py::_read_elmer_body_ids()` parses `mesh.elements` directly. Elmer's VTU `GeometryIds` cannot be trusted because `ResultOutput` may reorder elements. The triangle order in `mesh.elements` is assumed to match the VTU triangle order exactly.
-
-### 4. Parallel strands (`n_par`) must divide flux linkage
-In `postprocess.py::compute_results()`, the flux-linkage contribution from each body is divided by `n_par`. Without this, windings with `numberParallels > 1` overcount by `N_par`, giving a coupling coefficient `k ≈ sqrt(N_par) × k_true` (e.g. `k > 1` for `N_par = 3`).
-
-### 5. Transient winding loss is computed analytically, not from VTU Joule heating
-In `compute_results_transient()`, `P_cu` is calculated from the imposed current waveform and `σ_wire` because the SIF uses a **stranded coil** (`σ = 0` in turns), so Elmer reports zero Joule heating in conductor regions.
-
-### 6. Gmsh PNG export needs `DISPLAY`
-If gmsh tries to render a mesh PNG and `DISPLAY` is unset, it may fail silently. Benchmark scripts set `DISPLAY=:0` in the environment for this reason.
-
-### 7. Scratch workspace
+### 2. Post-process reads body IDs from `mesh.elements`, not the VTU
+### 3. Parallel strands (`n_par`) must divide flux linkage
+### 4. Transient winding loss is computed analytically, not from VTU Joule heating
+### 5. Scratch workspace
 - `scratch/` — gmsh `.msh`, `.png`, STEP exports, debug scripts output.
 - `scratch/elmer/` — ElmerGrid output, SIFs, VTUs, `mesh.elements`.
 - Both are `.gitignore`d. It is safe (and sometimes necessary) to `rm -rf scratch/elmer/` between runs.

@@ -70,8 +70,8 @@ class SolveResults:
     energy_method_L: float
 
 
-def _triangles_and_centroids(mesh: meshio.Mesh):
-    pts = mesh.points[:, :2]  # (r, z)
+def _triangles_and_centroids(mesh: meshio.Mesh, coordinate_system: str = "Axi Symmetric", component_depth: float = 1.0):
+    pts = mesh.points[:, :2]  # (r, z) or (x, y)
     tri_blocks = [cb for cb in mesh.cells if cb.type == "triangle"]
     all_tris = np.concatenate([cb.data for cb in tri_blocks], axis=0)
     # Physical tags for each triangle (one per element, same order as all_tris)
@@ -91,9 +91,13 @@ def _triangles_and_centroids(mesh: meshio.Mesh):
         (p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1])
         - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1])
     )
-    centroid = (p0 + p1 + p2) / 3.0  # (r, z)
-    # Axisymmetric differential volume element: 2π r dA
-    dV = 2.0 * math.pi * centroid[:, 0] * area
+    centroid = (p0 + p1 + p2) / 3.0
+    if coordinate_system.lower() in ("cartesian", "cartesian 2d"):
+        # Cartesian 2D: extrude by component_depth to get volume
+        dV = component_depth * area
+    else:
+        # Axisymmetric differential volume element: 2π r dA
+        dV = 2.0 * math.pi * centroid[:, 0] * area
     return pts, all_tris, area, centroid, dV, tags
 
 
@@ -112,6 +116,8 @@ def compute_results(
     temperature: float = 25.0,
     turn_polarity: dict[str, float] | None = None,
     turn_n_parallels: dict[str, int] | None = None,
+    coordinate_system: str = "Axi Symmetric",
+    component_depth: float = 1.0,
 ) -> SolveResults:
     """Read the VTU and compute the target quantities.
 
@@ -123,7 +129,7 @@ def compute_results(
     omega = 2.0 * math.pi * frequency
     m = meshio.read(vtu_path)
 
-    pts, tris, area, centroid, dV, _ = _triangles_and_centroids(m)
+    pts, tris, area, centroid, dV, _ = _triangles_and_centroids(m, coordinate_system, component_depth)
     r_c = centroid[:, 0]
 
     # Read true body IDs from the Elmer mesh.elements file.  Elmer's VTU
@@ -136,24 +142,51 @@ def compute_results(
 
     # Nodal field data — support both old ("potential re") and new ("a re") naming
     pd = {k.lower(): v for k, v in m.point_data.items()}
+    cd = {k.lower(): v for k, v in m.cell_data.items()}
     A_re = np.asarray(pd.get("a re", pd.get("potential re", np.zeros(len(pts))))).ravel()
     A_im = np.asarray(pd.get("a im", pd.get("potential im", np.zeros(len(pts))))).ravel()
 
-    # B field: new bSolver exports "B re 1/2" and "B im 1/2"; old CalcFields uses
-    # "magnetic flux density re/im" as Nx2 arrays.
-    if "b re 1" in pd:
+    # B field: bSolver exports "b re 1/2" and "b im 1/2" as cell data;
+    # old CalcFields uses "magnetic flux density re/im" as point Nx2 arrays.
+    A_re_t = _per_triangle_node_mean(A_re, tris)
+    A_im_t = _per_triangle_node_mean(A_im, tris)
+    if "b re 1" in cd:
+        # Cell data from bSolver: meshio stores a list per cell block.
+        # We only need the triangle block (block 0); line elements (block 1)
+        # don't carry volumetric B.
+        tri_block_idx = next((i for i, cb in enumerate(m.cells) if cb.type == "triangle"), 0)
+        Br_t = np.stack([
+            np.asarray(cd["b re 1"][tri_block_idx]).ravel(),
+            np.asarray(cd["b re 2"][tri_block_idx]).ravel()
+        ], axis=1)
+        Bi_t = np.stack([
+            np.asarray(cd["b im 1"][tri_block_idx]).ravel(),
+            np.asarray(cd["b im 2"][tri_block_idx]).ravel()
+        ], axis=1)
+        # Create nodal Br/Bi by averaging surrounding cell values for any code
+        # that still expects nodal arrays (e.g. diagnostic output).
+        node_to_cells = [[] for _ in range(len(pts))]
+        for tri_idx, tri in enumerate(tris):
+            for nid in tri:
+                node_to_cells[nid].append(tri_idx)
+        Br = np.zeros((len(pts), 2))
+        Bi = np.zeros((len(pts), 2))
+        for nid, cells in enumerate(node_to_cells):
+            if cells:
+                Br[nid] = Br_t[cells].mean(axis=0)
+                Bi[nid] = Bi_t[cells].mean(axis=0)
+    elif "b re 1" in pd:
         Br = np.stack([pd["b re 1"], pd.get("b re 2", np.zeros(len(pts)))], axis=1)
         Bi = np.stack([pd["b im 1"], pd.get("b im 2", np.zeros(len(pts)))], axis=1)
+        Br_t = _per_triangle_node_mean(Br, tris)
+        Bi_t = _per_triangle_node_mean(Bi, tris)
     else:
         Br_raw = pd.get("magnetic flux density re", np.zeros((len(pts), 2)))
         Bi_raw = pd.get("magnetic flux density im", np.zeros((len(pts), 2)))
         Br = np.asarray(Br_raw)[:, :2]
         Bi = np.asarray(Bi_raw)[:, :2]
-
-    A_re_t = _per_triangle_node_mean(A_re, tris)
-    A_im_t = _per_triangle_node_mean(A_im, tris)
-    Br_t = _per_triangle_node_mean(Br, tris)  # (N_tri, 2)
-    Bi_t = _per_triangle_node_mean(Bi, tris)
+        Br_t = _per_triangle_node_mean(Br, tris)
+        Bi_t = _per_triangle_node_mean(Bi, tris)
     B_mag2 = Br_t[:, 0] ** 2 + Br_t[:, 1] ** 2 + Bi_t[:, 0] ** 2 + Bi_t[:, 1] ** 2
 
     # Body masks
@@ -279,6 +312,51 @@ def compute_results(
     )
 
 
+def _b_from_az_cartesian(
+    pts: np.ndarray, tris: np.ndarray, Az: np.ndarray
+) -> np.ndarray:
+    """Compute Cartesian 2D B-field (Bx, By) from nodal Az.
+
+    Bx = dAz/dy,  By = -dAz/dx  (constant per triangle, then area-averaged to nodes).
+    """
+    p0 = pts[tris[:, 0]]
+    p1 = pts[tris[:, 1]]
+    p2 = pts[tris[:, 2]]
+    a0 = Az[tris[:, 0]]
+    a1 = Az[tris[:, 1]]
+    a2 = Az[tris[:, 2]]
+
+    dx1 = p1[:, 0] - p0[:, 0]
+    dy1 = p1[:, 1] - p0[:, 1]
+    dx2 = p2[:, 0] - p0[:, 0]
+    dy2 = p2[:, 1] - p0[:, 1]
+    det = dx1 * dy2 - dx2 * dy1
+    det = np.where(np.abs(det) < 1e-30, 1e-30, det)
+
+    da1 = a1 - a0
+    da2 = a2 - a0
+
+    daz_dx = (da1 * dy2 - da2 * dy1) / det
+    daz_dy = (-da1 * dx2 + da2 * dx1) / det
+
+    Bx_tri = daz_dy
+    By_tri = -daz_dx
+    area = 0.5 * np.abs(det)
+
+    n_nodes = pts.shape[0]
+    B_nodes = np.zeros((n_nodes, 2), dtype=np.float64)
+    weight = np.zeros(n_nodes, dtype=np.float64)
+    for i in range(3):
+        nodes = tris[:, i]
+        B_nodes[nodes, 0] += Bx_tri * area
+        B_nodes[nodes, 1] += By_tri * area
+        weight[nodes] += area
+    weight = np.where(weight < 1e-30, 1e-30, weight)
+    B_nodes[:, 0] /= weight
+    B_nodes[:, 1] /= weight
+    return B_nodes
+
+
 def compute_results_transient(
     vtu_paths: list[Path],
     core_props: "CoreProps",
@@ -291,6 +369,8 @@ def compute_results_transient(
     I_of_t: list[float] | None = None,
     lm_polarity: dict[str, float] | None = None,
     turn_n_parallels: dict[str, int] | None = None,
+    coordinate_system: str = "Axi Symmetric",
+    component_depth: float = 1.0,
 ) -> SolveResults:
     """Post-process a list of transient VTU files (one per saved timestep).
 
@@ -310,7 +390,7 @@ def compute_results_transient(
     # ---------- Read all timesteps into arrays ----------
     # First pass: get mesh topology (constant across steps)
     m0 = meshio.read(vtu_paths[0])
-    pts, tris, area, centroid, dV, _ = _triangles_and_centroids(m0)
+    pts, tris, area, centroid, dV, _ = _triangles_and_centroids(m0, coordinate_system, component_depth)
     n_nodes = pts.shape[0]
     n_tri = tris.shape[0]
 
@@ -324,6 +404,8 @@ def compute_results_transient(
     JH_all = np.zeros((n, n_nodes), dtype=np.float64)
     Az_all = np.zeros((n, n_nodes), dtype=np.float64)
 
+    is_cartesian = coordinate_system.lower() in ("cartesian", "cartesian 2d")
+
     for i, p in enumerate(vtu_paths):
         mi = meshio.read(p)
         B_field = mi.point_data.get("magnetic flux density")
@@ -331,6 +413,15 @@ def compute_results_transient(
             B_field = mi.point_data.get("Magnetic Flux Density")
         if B_field is not None:
             B_all[i] = np.asarray(B_field)[:, :2]
+        # Fallback: Elmer's MagnetoDynamicsCalcFields writes zero B in Cartesian 2D.
+        # Reconstruct B from Az gradients numerically.
+        if is_cartesian and np.max(np.abs(B_all[i])) < 1e-20:
+            Az = mi.point_data.get("az")
+            if Az is None:
+                Az = mi.point_data.get("Az")
+            if Az is not None:
+                Az_arr = np.asarray(Az).ravel()
+                B_all[i] = _b_from_az_cartesian(pts, tris, Az_arr)
         JH = mi.point_data.get("joule heating")
         if JH is None:
             JH = mi.point_data.get("Joule Heating")
@@ -393,7 +484,10 @@ def compute_results_transient(
             if polarity == 0.0:
                 continue
             n_par = (turn_n_parallels or {}).get(nm, 1)
-            turn_area_phys = dV[mk].sum() / (2.0 * math.pi * max(r_c[mk].mean(), 1e-12))
+            if is_cartesian:
+                turn_area_phys = dV[mk].sum() / max(component_depth, 1e-12)
+            else:
+                turn_area_phys = dV[mk].sum() / (2.0 * math.pi * max(r_c[mk].mean(), 1e-12))
             J0 = (abs(I_at_peak) / max(n_par, 1) / max(turn_area_phys, 1e-30)) * polarity
             contrib += float((Az_t_peak[mk] * J0 * dV[mk]).sum())
         L_m = abs(contrib) / (I_at_peak ** 2)
@@ -410,7 +504,10 @@ def compute_results_transient(
         if not mk.any():
             continue
         n_par = (turn_n_parallels or {}).get(nm, 1)
-        turn_area_phys = dV[mk].sum() / (2.0 * math.pi * max(r_c[mk].mean(), 1e-12))
+        if is_cartesian:
+            turn_area_phys = dV[mk].sum() / max(component_depth, 1e-12)
+        else:
+            turn_area_phys = dV[mk].sum() / (2.0 * math.pi * max(r_c[mk].mean(), 1e-12))
         dV_turn = dV[mk].sum()
         for step in range(n):
             J0 = I_arr[step] / max(n_par, 1) / max(turn_area_phys, 1e-30)
@@ -538,14 +635,14 @@ def parse_capacitance_matrix(
     return out
 
 
-def compute_c_stray(vtu_path: Path) -> float:
+def compute_c_stray(vtu_path: Path, coordinate_system: str = "Axi Symmetric", component_depth: float = 1.0) -> float:
     """C_stray = 2·W_e/V² with V=1 V set in the SIF.
 
     Uses Elmer's `electric energy density` nodal field (= (ε/2)|E|² with
     the per-body ε already applied), integrated in the axisymmetric volume.
     """
     m = meshio.read(vtu_path)
-    pts, tris, area, centroid, dV, _ = _triangles_and_centroids(m)
+    pts, tris, area, centroid, dV, _ = _triangles_and_centroids(m, coordinate_system, component_depth)
     w = np.asarray(m.point_data["electric energy density"]).ravel()
     w_t = (w[tris[:, 0]] + w[tris[:, 1]] + w[tris[:, 2]]) / 3.0
     W_e = float(np.sum(w_t * dV))

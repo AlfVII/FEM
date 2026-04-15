@@ -64,6 +64,7 @@ def build_mesh(
     core_target: float = 5e-4,
     air_target: float = 1e-3,
     gap_refinements: list[tuple[float, float, float]] | None = None,
+    axisymmetric: bool = True,
 ) -> MeshDiagnostics:
     """Build the 2D conforming mesh and return diagnostics + paths.
 
@@ -183,19 +184,34 @@ def build_mesh(
                 role_to_surfs.setdefault(key, []).append(tag)
         role_to_surfs["air"] = air_surfs
 
-        # Split each turn role into +/- sub-groups by centroid x-sign so that
-        # each crossing of the ring gets its own Elmer body (opposite current).
+        # Detect toroidal core from the original tagged_faces.
+        is_toroidal = any(tf.role == "core" and tf.winding is None for tf in tagged_faces) and \
+                      any(tf.role == "turn" for tf in tagged_faces)
+        # Heuristic: if the core face is an annulus (has inner wires), it's likely toroidal.
+        core_faces = [tf for tf in tagged_faces if tf.role == "core"]
+        if core_faces:
+            first_core = core_faces[0].face
+            is_toroidal = len(list(first_core.innerWires())) > 0
+
+        # Split each turn role into +/- sub-groups.
+        # For normal axisymmetric parts: split by centroid x-sign (left/right halves).
+        # For toroids: keep inner and outer dots as the SAME body (they are the same
+        # physical turn cut at z=0).  The solver will apply a single current to both.
         split_role_to_surfs: dict[str, list[int]] = {}
         for name, surfs in role_to_surfs.items():
             if not name.startswith("turn_") or not surfs:
                 split_role_to_surfs[name] = surfs
                 continue
-            plus = [t for t in surfs if centroids[t][0] >= 0.0]
-            minus = [t for t in surfs if centroids[t][0] < 0.0]
-            if plus:
-                split_role_to_surfs[f"{name}_plus"] = plus
-            if minus:
-                split_role_to_surfs[f"{name}_minus"] = minus
+            if is_toroidal:
+                # All surfaces for this turn belong to one body
+                split_role_to_surfs[name] = surfs
+            else:
+                plus = [t for t in surfs if centroids[t][0] >= 0.0]
+                minus = [t for t in surfs if centroids[t][0] < 0.0]
+                if plus:
+                    split_role_to_surfs[f"{name}_plus"] = plus
+                if minus:
+                    split_role_to_surfs[f"{name}_minus"] = minus
         role_to_surfs = split_role_to_surfs
 
         # Physical groups
@@ -331,8 +347,8 @@ def build_mesh(
                 gmsh.model.mesh.field.setNumber(ball, "XCenter", gx)
                 gmsh.model.mesh.field.setNumber(ball, "YCenter", gy)
                 gmsh.model.mesh.field.setNumber(ball, "ZCenter", 0.0)
-                gmsh.model.mesh.field.setNumber(ball, "Radius", max(g_len * 5.0, 0.5e-3))
-                gmsh.model.mesh.field.setNumber(ball, "VIn", max(g_len / 2.0, first_layer))
+                gmsh.model.mesh.field.setNumber(ball, "Radius", max(g_len * 4.0, 0.3e-3))
+                gmsh.model.mesh.field.setNumber(ball, "VIn", max(g_len / 3.0, 5e-6))
                 gmsh.model.mesh.field.setNumber(ball, "VOut", air_target)
                 all_fields.append(ball)
 
@@ -361,22 +377,8 @@ def build_mesh(
                     total += len(etags)
             conductor_counts[name] = total
 
-        # PNG render
-        png_path = output_dir / f"{base_name}.png"
-        try:
-            if os.environ.get("FEM_NO_PNG"):
-                png_path = None
-            else:
-                gmsh.option.setNumber("General.GraphicsWidth", 1600)
-                gmsh.option.setNumber("General.GraphicsHeight", 1200)
-                gmsh.option.setNumber("Mesh.SurfaceFaces", 1)
-                gmsh.option.setNumber("Mesh.ColorCarousel", 2)
-                gmsh.fltk.initialize()
-                gmsh.write(str(png_path))
-                gmsh.fltk.finalize()
-        except Exception as e:
-            print(f"[warn] PNG render failed: {e}")
-            png_path = None
+        # PNG rendering permanently disabled to avoid GUI pop-ups
+        png_path = None
 
     gmsh.finalize()
 

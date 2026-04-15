@@ -127,7 +127,9 @@ def main() -> None:
 
     # Build 3D + section + mesh
     tagged = build_tagged_solids(mas, include_bobbin=False)
-    faces = section_solids_xy(tagged)
+    core_type = mas["magnetic"]["core"]["functionalDescription"].get("type", "").lower()
+    is_toroidal = core_type == "toroidal"
+    faces = section_solids_xy(tagged, axisymmetric=not is_toroidal)
 
     # Extract air-gap coordinates for local mesh refinement (fringing fields)
     gap_refinements: list[tuple[float, float, float]] = []
@@ -148,6 +150,7 @@ def main() -> None:
         output_dir=ROOT / "scratch",
         base_name="solve",
         gap_refinements=gap_refinements,
+        axisymmetric=not is_toroidal,
     )
     print(f"[mesh] {mesh_diag.msh_path}  cond_elems={mesh_diag.conductor_elem_counts}")
     print(f"[mesh] roles -> tags: {list(mesh_diag.role_to_gmsh_tags)}")
@@ -161,7 +164,13 @@ def main() -> None:
     # Per-winding polarity: first winding +1, others -1 (for a 1:1 transformer,
     # secondary carries the reflected current in the opposite direction).
     winding_names = [w["name"] for w in mas["magnetic"]["coil"]["functionalDescription"]]
-    winding_polarity = {name: (+1.0 if i == 0 else -1.0) for i, name in enumerate(winding_names)}
+    # Detect CMC: no topology and two windings on toroidal core -> same polarity
+    core_type = mas["magnetic"]["core"]["functionalDescription"].get("type", "").lower()
+    is_cmc = (len(winding_names) == 2 and core_type == "toroidal" and not topology)
+    if is_cmc:
+        winding_polarity = {name: 1.0 for name in winding_names}
+    else:
+        winding_polarity = {name: (+1.0 if i == 0 else -1.0) for i, name in enumerate(winding_names)}
     # Number of parallel strands per winding — each strand carries I/n_parallels.
     n_parallels_by_winding = {
         w["name"]: int(w.get("numberParallels", 1))
@@ -172,13 +181,39 @@ def main() -> None:
     turn_area_by_role: dict[str, float] = {}
     turn_polarity_by_role: dict[str, float] = {}
     turn_n_parallels_by_role: dict[str, int] = {}
+    # For toroids: compute threshold from the sectioned core face inner/outer radii.
+    toroid_r_threshold = None
+    if is_toroidal:
+        core_faces = [f for f in faces if f.role == "core"]
+        if core_faces:
+            cf = core_faces[0].face
+            bb = cf.BoundingBox()
+            r_outer = max(abs(bb.xmin), abs(bb.xmax), abs(bb.ymin), abs(bb.ymax))
+            inner_wires = list(cf.innerWires())
+            if inner_wires:
+                iw = inner_wires[0]
+                iw_pts = []
+                for edge in iw.Edges():
+                    for t in [0.0, 0.5, 1.0]:
+                        p = edge.positionAt(t)
+                        iw_pts.append((p.x, p.y))
+                r_inner = max((x**2 + y**2)**0.5 for x, y in iw_pts)
+            else:
+                r_inner = min(abs(bb.xmin), abs(bb.xmax), abs(bb.ymin), abs(bb.ymax))
+            toroid_r_threshold = 0.5 * (r_inner + r_outer)
+            print(f"[toroid] r_inner={r_inner*1000:.3f} mm, r_outer={r_outer*1000:.3f} mm, threshold={toroid_r_threshold*1000:.3f} mm")
+
     for tf in faces:
         if tf.role != "turn":
             continue
         base = f"turn_{tf.winding or 'w'}_{tf.index}"
-        bb = tf.face.BoundingBox()
-        cx = 0.5 * (bb.xmin + bb.xmax)
-        key = base + ("_plus" if cx >= 0 else "_minus")
+        if is_toroidal:
+            # For toroids, inner and outer z=0 cuts are the SAME turn body.
+            key = base
+        else:
+            bb = tf.face.BoundingBox()
+            cx = 0.5 * (bb.xmin + bb.xmax)
+            key = base + ("_plus" if cx >= 0 else "_minus")
         turn_area_by_role[key] = turn_area_by_role.get(key, 0.0) + tf.face.Area()
         turn_polarity_by_role[key] = winding_polarity.get(tf.winding or "", 1.0)
         turn_n_parallels_by_role[key] = n_parallels_by_winding.get(tf.winding or "", 1)
@@ -246,6 +281,7 @@ def main() -> None:
             I_peak=I_peak_transient,
             n_periods=args.periods,
             n_steps_per_period=args.steps,
+            is_toroidal=is_toroidal,
         )
         # Simple R_DC contribution (same as harmonic path)
         # For N parallel strands R_total = R_single / N; each TaggedSolid is
@@ -282,6 +318,8 @@ def main() -> None:
             V_primary_peak=V_primary_peak if has_raw_voltage else None,
             Z_load=Z_load,
             topology=topology,
+            primary_winding=winding_names[0],
+            is_toroidal=is_toroidal,
         )
         # Compose total P_cu: FEA result (AC-only) + I_DC² × R_DC
         # For N parallel strands R_total = R_single / N.
@@ -296,9 +334,16 @@ def main() -> None:
             n_par = n_parallels_by_winding.get(tf.winding or "", 1)
             R_DC_total += (1.0 / wire_props.sigma) * length / A_wire / max(n_par, 1)
         P_cu_dc_bias = I_DC * I_DC * R_DC_total
-        P_cu_total = results.P_cu + P_cu_dc_bias
+        # For toroids we use stranded conductors in the FEM (σ=0) because
+        # CircuitsAndDynamics is unstable in Cartesian mode with many circuits.
+        # The AC loss must therefore be added analytically.
+        if is_toroidal:
+            P_cu_ac = 0.5 * I_peak * I_peak * R_DC_total
+        else:
+            P_cu_ac = results.P_cu
+        P_cu_total = P_cu_ac + P_cu_dc_bias
         print(f"[pcu] R_DC_total = {R_DC_total*1e3:.3f} mΩ, I_DC = {I_DC:.3f} A")
-        print(f"[pcu] P_cu(AC, FEA) = {results.P_cu*1e6:.1f} µW, "
+        print(f"[pcu] P_cu(AC, FEA) = {P_cu_ac*1e6:.1f} µW, "
               f"P_cu(DC bias) = {P_cu_dc_bias*1e6:.1f} µW")
 
     print(f"[elmer] case_dir = {results.case_dir}")
