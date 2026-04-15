@@ -110,6 +110,9 @@ def run_fem(path):
             capture_output=True, text=True, timeout=600, env=ENV, cwd=FEM_DIR,
         )
         out = r.stdout + r.stderr
+        if "TODO: 2D planar/axisymmetric solve does not support toroidal cores" in out:
+            print("  FEM: TODO (toroid not supported in 2D)")
+            return None
         result = {}
         m = re.search(r'L_m \(flux-linkage\)\s+=\s+([\d.eE+\-]+)\s+nH', out)
         result['L_m'] = float(m.group(1)) if m else None

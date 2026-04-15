@@ -226,9 +226,14 @@ def compute_results(
         pol = _pol.get(nm, 0.0)
         if pol == 0.0:
             continue
-        # Physical cross-section area: A_c = Σ dA_k = Σ dV_k / (2π r_k)
-        r_mk = r_c[mk]
-        A_c = float(np.sum(dV[mk] / (2.0 * math.pi * np.maximum(r_mk, 1e-12))))
+        # Physical cross-section area:
+        #   Axisymmetric: A_c = Σ dV_k / (2π r_k)
+        #   Cartesian:    A_c = Σ dV_k / component_depth
+        if coordinate_system.lower() in ("cartesian", "cartesian 2d"):
+            A_c = float(np.sum(dV[mk])) / max(component_depth, 1e-12)
+        else:
+            r_mk = r_c[mk]
+            A_c = float(np.sum(dV[mk] / (2.0 * math.pi * np.maximum(r_mk, 1e-12))))
         if A_c < 1e-30:
             continue
         # Divide by n_par: for windings with N_par parallel strands, each body

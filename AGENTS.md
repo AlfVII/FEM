@@ -60,9 +60,15 @@ The old polygon-based centroid lookup was removed because it failed when outer w
 - `scratch/elmer/` — ElmerGrid output, SIFs, VTUs, `mesh.elements`.
 - Both are `.gitignore`d. It is safe (and sometimes necessary) to `rm -rf scratch/elmer/` between runs.
 
+## Toroidal cores — TODO (awaiting 3D)
+
+Toroidal inductors / CMCs **cannot be solved accurately in 2D** with this pipeline. The `z=0` slice produces disconnected current dots, and neither planar 2D nor axisymmetric `(r,z)` can represent closed toroidal current loops. Any 2D result for toroids is physically meaningless (inductance off by 1–3 orders of magnitude).
+
+`solve_full.py` now raises `NotImplementedError` with a clear TODO message when it encounters a toroidal core. Benchmark / comparison scripts skip these examples gracefully. A true 3D solver (Elmer `WhitneyAVSolver`) is required and is in progress.
+
 ## Gotchas when editing
 
-- **Do not trust `gmsh.model.occ.getCenterOfMass()` alone** for face classification after fragment — it fails when outer wires have unexpected winding order (CW vs CCW). The current code uses `out_map` tracking instead.
+- **Do not trust `gmsh.model.occ.getCenterOfMass()` alone** for face classification after fragment — it fails when outer wires had unexpected winding order (CW vs CCW). The current code uses `out_map` tracking instead.
 - **CadQuery `Shape` vs `Solid/Compound`**: MVB sometimes returns a generic `cq.Shape`. `section2d.py` unwraps it via `val.Solids()` before sectioning.
 - **Polarity & sign conventions**: `_plus` / `_minus` bodies are split by centroid x-sign (`x ≥ 0` vs `x < 0`). Current in `_minus` is implicitly negative. Primary winding polarity is `+1`, secondary is `-1` in `solve_full.py`.
 - **SIF body numbers ≠ gmsh physical group numbers**: `elmer_writer.py::write_sif()` remaps them. Always use the returned `body_name_to_tag` dict when matching post-process masks.

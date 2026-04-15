@@ -193,18 +193,27 @@ def build_mesh(
             first_core = core_faces[0].face
             is_toroidal = len(list(first_core.innerWires())) > 0
 
-        # Split each turn role into +/- sub-groups.
+        # Split each turn role into sub-groups.
         # For normal axisymmetric parts: split by centroid x-sign (left/right halves).
-        # For toroids: keep inner and outer dots as the SAME body (they are the same
-        # physical turn cut at z=0).  The solver will apply a single current to both.
+        # For toroids: split by radial distance from origin into _inner and _outer.
+        # In a real toroidal turn, current flows +z through the inner hole and -z
+        # around the outside (or vice versa).  Modeling them as opposite currents
+        # in planar 2D reproduces the closed-loop topology (see FEMM planar toroid
+        # approach: inner conductor +I, outer conductor -I, same number of turns).
         split_role_to_surfs: dict[str, list[int]] = {}
         for name, surfs in role_to_surfs.items():
             if not name.startswith("turn_") or not surfs:
                 split_role_to_surfs[name] = surfs
                 continue
             if is_toroidal:
-                # All surfaces for this turn belong to one body
-                split_role_to_surfs[name] = surfs
+                dists = [math.hypot(centroids[t][0], centroids[t][1]) for t in surfs]
+                mean_dist = sum(dists) / len(dists)
+                inner = [t for t, d in zip(surfs, dists) if d < mean_dist]
+                outer = [t for t, d in zip(surfs, dists) if d >= mean_dist]
+                if inner:
+                    split_role_to_surfs[f"{name}_inner"] = inner
+                if outer:
+                    split_role_to_surfs[f"{name}_outer"] = outer
             else:
                 plus = [t for t in surfs if centroids[t][0] >= 0.0]
                 minus = [t for t in surfs if centroids[t][0] < 0.0]

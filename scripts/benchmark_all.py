@@ -37,7 +37,10 @@ for idx, example in enumerate(examples, 1):
             capture_output=True, text=True, timeout=FEA_TIMEOUT, env=ENV
         )
         out = r.stdout + r.stderr
-        if r.returncode != 0:
+        if "TODO: 2D planar/axisymmetric solve does not support toroidal cores" in out:
+            notes_fea = "TODO_3D"
+            L_fea = P_cu_fea = P_core_fea = B_peak_fea = ""
+        elif r.returncode != 0:
             notes_fea = "crash"
             # Extract last error
             for line in reversed(out.splitlines()):

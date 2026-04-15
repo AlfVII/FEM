@@ -129,6 +129,11 @@ def main() -> None:
     tagged = build_tagged_solids(mas, include_bobbin=False)
     core_type = mas["magnetic"]["core"]["functionalDescription"].get("type", "").lower()
     is_toroidal = core_type == "toroidal"
+    if is_toroidal:
+        raise NotImplementedError(
+            "TODO: 2D planar/axisymmetric solve does not support toroidal cores. "
+            "A true 3D model (in progress) is required for accurate toroid simulation."
+        )
     faces = section_solids_xy(tagged, axisymmetric=not is_toroidal)
 
     # Extract air-gap coordinates for local mesh refinement (fringing fields)
@@ -208,14 +213,26 @@ def main() -> None:
             continue
         base = f"turn_{tf.winding or 'w'}_{tf.index}"
         if is_toroidal:
-            # For toroids, inner and outer z=0 cuts are the SAME turn body.
-            key = base
+            # In planar 2D a toroidal turn is represented by two z-directed
+            # conductors: one at the inner radius, one at the outer radius.
+            # They must carry opposite currents to form a closed loop (see
+            # FEMM planar toroid tutorial: inner +I, outer -I).
+            bb = tf.face.BoundingBox()
+            cx = 0.5 * (bb.xmin + bb.xmax)
+            cy = 0.5 * (bb.ymin + bb.ymax)
+            r = math.hypot(cx, cy)
+            key = base + ("_inner" if r < toroid_r_threshold else "_outer")
+            pol = winding_polarity.get(tf.winding or "", 1.0)
+            # outer conductor gets opposite current to inner conductor
+            if key.endswith("_outer"):
+                pol = -pol
         else:
             bb = tf.face.BoundingBox()
             cx = 0.5 * (bb.xmin + bb.xmax)
             key = base + ("_plus" if cx >= 0 else "_minus")
+            pol = winding_polarity.get(tf.winding or "", 1.0)
         turn_area_by_role[key] = turn_area_by_role.get(key, 0.0) + tf.face.Area()
-        turn_polarity_by_role[key] = winding_polarity.get(tf.winding or "", 1.0)
+        turn_polarity_by_role[key] = pol
         turn_n_parallels_by_role[key] = n_parallels_by_winding.get(tf.winding or "", 1)
 
     # Effective 3D depth of the section (the extent normal to the cut plane).
