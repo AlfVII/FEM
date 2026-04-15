@@ -640,15 +640,54 @@ def parse_capacitance_matrix(
     return out
 
 
+def _read_vtu_with_vtk(vtu_path: Path):
+    """Fallback VTU reader using vtk when meshio chokes on higher-order fields."""
+    import vtk
+
+    reader = vtk.vtkXMLUnstructuredGridReader()
+    reader.SetFileName(str(vtu_path))
+    reader.Update()
+    grid = reader.GetOutput()
+
+    pts = np.array(grid.GetPoints().GetData())
+    tris = []
+    for i in range(grid.GetNumberOfCells()):
+        cell = grid.GetCell(i)
+        if cell.GetCellType() == 5:  # VTK_TRIANGLE
+            tri = [cell.GetPointId(j) for j in range(3)]
+            tris.append(tri)
+    tris = np.array(tris, dtype=int)
+
+    pd = grid.GetPointData()
+    w_arr = pd.GetArray("electric energy density")
+    w = np.array([w_arr.GetValue(i) for i in range(w_arr.GetNumberOfTuples())])
+    return pts, tris, w
+
+
 def compute_c_stray(vtu_path: Path, coordinate_system: str = "Axi Symmetric", component_depth: float = 1.0) -> float:
     """C_stray = 2·W_e/V² with V=1 V set in the SIF.
 
     Uses Elmer's `electric energy density` nodal field (= (ε/2)|E|² with
     the per-body ε already applied), integrated in the axisymmetric volume.
     """
-    m = meshio.read(vtu_path)
-    pts, tris, area, centroid, dV, _ = _triangles_and_centroids(m, coordinate_system, component_depth)
-    w = np.asarray(m.point_data["electric energy density"]).ravel()
+    try:
+        m = meshio.read(vtu_path)
+        pts, tris, area, centroid, dV, _ = _triangles_and_centroids(m, coordinate_system, component_depth)
+        w = np.asarray(m.point_data["electric energy density"]).ravel()
+    except ValueError:
+        # meshio fails when Elmer writes higher-order fields with mismatching
+        # node counts (e.g. StatElecSolver on some meshes). Fall back to vtk.
+        pts, tris, w = _read_vtu_with_vtk(vtu_path)
+        p0 = pts[tris[:, 0]]
+        p1 = pts[tris[:, 1]]
+        p2 = pts[tris[:, 2]]
+        area = 0.5 * np.linalg.norm(np.cross(p1 - p0, p2 - p0), axis=1)
+        centroid = (p0 + p1 + p2) / 3.0
+        if coordinate_system.lower() in ("cartesian", "cartesian 2d"):
+            dV = area * component_depth
+        else:
+            dV = 2.0 * math.pi * centroid[:, 0] * area
+
     w_t = (w[tris[:, 0]] + w[tris[:, 1]] + w[tris[:, 2]]) / 3.0
     W_e = float(np.sum(w_t * dV))
     V = 1.0

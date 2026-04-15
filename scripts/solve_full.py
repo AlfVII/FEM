@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, "/home/alf/OpenMagnetics/MVB/src")
 
+from PyOpenMagnetics import PyOpenMagnetics as PyOM
 from fem_mas.mas_loader import load_mas, load_core_material, load_wire_material, is_planar
 from fem_mas.geometry import build_tagged_solids
 from fem_mas.section2d import section_solids_xy
@@ -102,6 +103,37 @@ def main() -> None:
     core_name = mas["magnetic"]["core"]["functionalDescription"]["material"]
     core_mat = core_name if isinstance(core_name, dict) else load_core_material(core_name)
     core_props = resolve_core(core_mat, temperature, frequency)
+
+    # ---- Residual-gap correction ----
+    # MVB does not model very small (<~50 µm) residual gaps in the geometry, so
+    # the FEM core is treated as solid ungapped ferrite.  This overestimates L_m
+    # by the missing gap reluctance.  We correct μ_r_initial by the ratio of
+    # PyOM's gapped vs. ungapped inductance for the same core/coil/operating
+    # point, which is a physically sound first-order approximation.
+    _gaps = mas["magnetic"]["core"]["functionalDescription"].get("gapping", [])
+    if _gaps:
+        import copy as _copy
+        _mag_gapped = mas["magnetic"]
+        _mag_ungapped = _copy.deepcopy(_mag_gapped)
+        _mag_ungapped["core"]["functionalDescription"]["gapping"] = []
+        try:
+            _L_gapped = float(
+                PyOM.calculate_inductance_from_number_turns_and_gapping(
+                    _mag_gapped["core"], _mag_gapped["coil"], op, {}
+                )
+            )
+            _L_ungapped = float(
+                PyOM.calculate_inductance_from_number_turns_and_gapping(
+                    _mag_ungapped["core"], _mag_ungapped["coil"], op, {}
+                )
+            )
+            if _L_ungapped > 0:
+                _gap_factor = _L_gapped / _L_ungapped
+                if 0.01 < _gap_factor < 1.0:
+                    core_props.mu_r_initial *= _gap_factor
+                    print(f"[core] Applied residual-gap correction: mu_r scaled by {_gap_factor:.4f} -> {core_props.mu_r_initial:.1f}")
+        except Exception as _e:
+            print(f"[core] Residual-gap correction skipped: {_e}")
 
     wire_field = mas["magnetic"]["coil"]["functionalDescription"][0]["wire"]
     wire_mat_name = None
