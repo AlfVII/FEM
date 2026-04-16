@@ -67,9 +67,18 @@ def resolve_core(core_material: dict[str, Any], temperature: float, frequency: f
         mu_r_dc = float(init.get("value", init.get("magnitude", 0)))
     else:
         mu_r_dc = float(init)
-    complex_perm = core_material.get("permeability", {}).get("complex", {})
-    mu_r_f = _interp_by_frequency(complex_perm.get("real", []), frequency) if frequency > 0 else None
-    mu_r = float(mu_r_f) if mu_r_f is not None else float(mu_r_dc)
+    complex_perm = (core_material.get("permeability") or {}).get("complex") or {}
+    real_entries = complex_perm.get("real") or []
+    mu_r_f = _interp_by_frequency(real_entries, frequency) if frequency > 0 and real_entries else None
+    # μ' goes negative past the Snoek cutoff (e.g. 3C97 > 2.2 MHz).
+    # A negative μ_r in a magnetostatic solve is unphysical — fall back to
+    # DC μ_i so the solve stays well-posed. This is a conservative upper bound
+    # for L; a more faithful model would use complex-μ MagnetoDynamics, but
+    # that's out of scope for this pipeline.
+    if mu_r_f is not None and mu_r_f >= 1.0:
+        mu_r = float(mu_r_f)
+    else:
+        mu_r = float(mu_r_dc)
 
     # Resistivity → conductivity
     res = core_material.get("resistivity")

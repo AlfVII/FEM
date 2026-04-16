@@ -126,7 +126,12 @@ def main() -> None:
     # processedDescription, not the gapping list, and returns the same value
     # whether or not gapping is cleared — so the correction was a no-op).
     _core_fd = mas["magnetic"]["core"]["functionalDescription"]
-    _gaps = _core_fd.get("gapping", [])
+    # Only residual gaps are unmodelled by MVB (build_tagged_solids is called
+    # with include_residual_gaps=False). Non-residual gaps ("subtractive",
+    # "additive") already appear in the 3D geometry, so correcting for them
+    # here would double-count the reluctance.
+    _gaps = [g for g in _core_fd.get("gapping", [])
+             if (g.get("type") or "residual").lower() == "residual"]
     _pd = mas["magnetic"]["core"].get("processedDescription", {})
     _ep = _pd.get("effectiveParameters", {})
     _columns = _pd.get("columns", [])
