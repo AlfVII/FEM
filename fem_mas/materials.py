@@ -70,15 +70,21 @@ def resolve_core(core_material: dict[str, Any], temperature: float, frequency: f
     complex_perm = (core_material.get("permeability") or {}).get("complex") or {}
     real_entries = complex_perm.get("real") or []
     mu_r_f = _interp_by_frequency(real_entries, frequency) if frequency > 0 and real_entries else None
-    # μ' goes negative past the Snoek cutoff (e.g. 3C97 > 2.2 MHz).
-    # A negative μ_r in a magnetostatic solve is unphysical — fall back to
-    # DC μ_i so the solve stays well-posed. This is a conservative upper bound
-    # for L; a more faithful model would use complex-μ MagnetoDynamics, but
-    # that's out of scope for this pipeline.
-    if mu_r_f is not None and mu_r_f >= 1.0:
-        mu_r = float(mu_r_f)
-    else:
-        mu_r = float(mu_r_dc)
+    # Guards against unphysical / non-small-signal complex data:
+    #
+    # 1) μ' goes negative past the Snoek cutoff (e.g. 3C97 > 2.2 MHz).
+    #    Magnetostatic FEM can't model negative μ, so fall back to DC μ_i.
+    # 2) Some materials (notably powdered-iron / Kool Mu-style, e.g. material
+    #    "98") ship complex.real entries that are ~20× smaller than the
+    #    small-signal initial μ_i. Those are amplitude-dependent permeability
+    #    curves, not small-signal μ(f), and using them collapses L by an
+    #    order of magnitude. Reject complex data whose low-frequency endpoint
+    #    disagrees with initial μ by more than 2×.
+    mu_r = float(mu_r_dc)
+    if mu_r_f is not None and mu_r_f >= 1.0 and real_entries:
+        _low_f_val = float(sorted(real_entries, key=lambda e: float(e["frequency"]))[0]["value"])
+        if 0.5 * mu_r_dc <= _low_f_val <= 2.0 * mu_r_dc:
+            mu_r = float(mu_r_f)
 
     # Resistivity → conductivity
     res = core_material.get("resistivity")
