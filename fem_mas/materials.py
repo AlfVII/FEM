@@ -31,17 +31,45 @@ class CoreProps:
     steinmetz_ct2: float
 
 
+def _interp_by_frequency(entries: list[dict[str, Any]], target_hz: float) -> float | None:
+    """Log-frequency linear interpolation of {frequency, value} entries.
+    Returns None if entries is empty. Out-of-range → clamped to endpoint."""
+    if not entries:
+        return None
+    pts = sorted((float(e["frequency"]), float(e["value"])) for e in entries
+                 if e.get("frequency") is not None and e.get("value") is not None)
+    if not pts:
+        return None
+    if target_hz <= pts[0][0]:
+        return pts[0][1]
+    if target_hz >= pts[-1][0]:
+        return pts[-1][1]
+    import math as _m
+    lx = _m.log(target_hz)
+    for (f0, v0), (f1, v1) in zip(pts, pts[1:]):
+        if f0 <= target_hz <= f1:
+            t = (lx - _m.log(f0)) / (_m.log(f1) - _m.log(f0))
+            return v0 + t * (v1 - v0)
+    return pts[-1][1]
+
+
 def resolve_core(core_material: dict[str, Any], temperature: float, frequency: float) -> CoreProps:
     name = core_material.get("name", "?")
 
-    # Relative permeability
+    # Relative permeability: prefer frequency-dependent real part from
+    # permeability.complex.real (ferrite resonance can shift μ by 30-100% in
+    # the 100 kHz - 2 MHz range). Fall back to temperature-interpolated initial
+    # μ_i if complex data is missing or target frequency is out of range.
     init = core_material["permeability"]["initial"]
     if isinstance(init, list):
-        mu_r = _nearest_value(init, "temperature", temperature)
+        mu_r_dc = _nearest_value(init, "temperature", temperature)
     elif isinstance(init, dict):
-        mu_r = float(init.get("value", init.get("magnitude", 0)))
+        mu_r_dc = float(init.get("value", init.get("magnitude", 0)))
     else:
-        mu_r = float(init)
+        mu_r_dc = float(init)
+    complex_perm = core_material.get("permeability", {}).get("complex", {})
+    mu_r_f = _interp_by_frequency(complex_perm.get("real", []), frequency) if frequency > 0 else None
+    mu_r = float(mu_r_f) if mu_r_f is not None else float(mu_r_dc)
 
     # Resistivity → conductivity
     res = core_material.get("resistivity")
