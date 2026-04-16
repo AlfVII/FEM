@@ -290,10 +290,22 @@ def compute_results(
     #     J(x) = σ·jω·(<A>_body − A(x)) + I/A_body
     # Joule = (1/2) ∫ (|J_re|²+|J_im|²)/σ dV
     # With turn_I we have per-body I; when absent we fall back to σω²|A|² only.
+    #
+    # VALIDITY: the σω²|A-<A>|² formula assumes the conductor is thin enough
+    # that skin depth >> conductor thickness — so the external A field
+    # penetrates uniformly and the current density redistributes analytically.
+    # When the thinnest conductor dimension exceeds ~δ, this under-resolves
+    # skin/proximity and the result scales as f² without saturating (Dowell
+    # F_s curve shows saturation past Δ=h/δ=1). We estimate Δ for the active
+    # bodies and warn when out of validity so callers don't silently trust a
+    # bad number.
     use_fallback = JH_raw is None or P_cu_elmer <= 0.0
     P_cu_self_per_body: dict[str, float] = {}
     if use_fallback and wire_props.sigma > 0 and omega > 0:
         sigma = wire_props.sigma
+        # Skin depth in the conductor material at this frequency
+        _delta = math.sqrt(2.0 / (omega * MU0 * sigma))
+        _max_delta_ratio = 0.0
         _turn_I = (turn_polarity or {})  # not used directly; transport current term below
         for nm in turn_names:
             mk = body_mask(nm)
@@ -304,6 +316,15 @@ def compute_results(
                         else float(np.sum(dV[mk] / (2.0 * math.pi * np.maximum(r_c[mk], 1e-12)))))
             if A_c_body <= 0:
                 continue
+            # Estimate thinnest cross-section dimension: from the per-body
+            # bounding box of the triangle centroids (dominant aspect).
+            _bb_x_lo = float(pts[tris[mk]][:, :, 0].min())
+            _bb_x_hi = float(pts[tris[mk]][:, :, 0].max())
+            _bb_y_lo = float(pts[tris[mk]][:, :, 1].min())
+            _bb_y_hi = float(pts[tris[mk]][:, :, 1].max())
+            _h_min = min(_bb_x_hi - _bb_x_lo, _bb_y_hi - _bb_y_lo)
+            if _h_min > 0:
+                _max_delta_ratio = max(_max_delta_ratio, _h_min / _delta)
             w = dV[mk] / max(float(np.sum(dV[mk])), 1e-30)
             A_mean_re = float(np.sum(A_re_t[mk] * w))
             A_mean_im = float(np.sum(A_im_t[mk] * w))
@@ -318,6 +339,18 @@ def compute_results(
             # For now, omit and let the caller add I²R_DC/2 externally; we
             # return just the AC (eddy) part when taking the fallback.
             P_cu_self_per_body[nm] = P_eddy
+        if _max_delta_ratio > 1.0:
+            import warnings
+            warnings.warn(
+                f"postprocess stranded-mode AC fallback used with h/δ="
+                f"{_max_delta_ratio:.2f} > 1 (δ={_delta*1e6:.1f} µm). The "
+                f"σω²|A-<A>|² formula assumes skin depth >> conductor "
+                f"thickness; at this frequency losses will be overpredicted "
+                f"(grows as f² without saturation). Prefer the massive "
+                f"conductor path (unset FEM_FORCE_STRANDED and avoid "
+                f"multi-turn Cartesian planar).",
+                stacklevel=2,
+            )
     if use_fallback and P_cu_self_per_body:
         P_cu_per_body = P_cu_self_per_body
         P_cu = float(sum(P_cu_per_body.values()))
