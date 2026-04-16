@@ -22,7 +22,10 @@ from fem_mas.run_elmer import build_and_run
 
 TEST_CASES = [
     {
-        "name": "One_Turn_No_Fringing",
+        # Planar-ER (round center column, ER 28/6.5/21) — 1 turn 5 mm × 0.5 mm
+        # foil on an ungapped core, 500 A peak sinusoidal. Natural axisymmetric
+        # geometry — used to validate the axi path end-to-end.
+        "name": "One_Turn_ER_No_Fringing",
         "file": "Test_Winding_Losses_One_Turn_Planar_Sinusoidal_No_Fringing.json",
         "freqs": [1, 10000, 20000, 30000, 40000, 50000, 60000, 70000, 80000, 90000,
                   100000, 200000, 300000, 400000, 500000, 600000, 700000, 800000, 900000, 1000000],
