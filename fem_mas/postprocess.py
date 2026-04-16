@@ -152,19 +152,24 @@ def compute_results(
     # old CalcFields uses "magnetic flux density re/im" as point Nx2 arrays.
     A_re_t = _per_triangle_node_mean(A_re, tris)
     A_im_t = _per_triangle_node_mean(A_im, tris)
-    if "b re 1" in cd:
+    if "b re" in cd or "b re 1" in cd:
         # Cell data from bSolver: meshio stores a list per cell block.
         # We only need the triangle block (block 0); line elements (block 1)
-        # don't carry volumetric B.
+        # don't carry volumetric B. Newer bSolver writes "b re" as a single
+        # Nx3 vector field; older builds emitted separate "b re 1" / "b re 2"
+        # scalar components.
         tri_block_idx = next((i for i, cb in enumerate(m.cells) if cb.type == "triangle"), 0)
-        Br_t = np.stack([
-            np.asarray(cd["b re 1"][tri_block_idx]).ravel(),
-            np.asarray(cd["b re 2"][tri_block_idx]).ravel()
-        ], axis=1)
-        Bi_t = np.stack([
-            np.asarray(cd["b im 1"][tri_block_idx]).ravel(),
-            np.asarray(cd["b im 2"][tri_block_idx]).ravel()
-        ], axis=1)
+        def _tri(key):
+            raw = cd[key]
+            return np.asarray(raw[tri_block_idx]) if isinstance(raw, list) else np.asarray(raw)
+        if "b re" in cd:
+            Br_v = _tri("b re")
+            Bi_v = _tri("b im")
+            Br_t = Br_v[:, :2] if Br_v.ndim == 2 else np.column_stack([Br_v, np.zeros(len(Br_v))])
+            Bi_t = Bi_v[:, :2] if Bi_v.ndim == 2 else np.column_stack([Bi_v, np.zeros(len(Bi_v))])
+        else:
+            Br_t = np.stack([_tri("b re 1").ravel(), _tri("b re 2").ravel()], axis=1)
+            Bi_t = np.stack([_tri("b im 1").ravel(), _tri("b im 2").ravel()], axis=1)
         # Create nodal Br/Bi by averaging surrounding cell values for any code
         # that still expects nodal arrays (e.g. diagnostic output).
         node_to_cells = [[] for _ in range(len(pts))]

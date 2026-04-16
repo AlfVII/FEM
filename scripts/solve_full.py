@@ -118,34 +118,62 @@ def main() -> None:
 
     # ---- Residual-gap correction ----
     # MVB does not model very small (<~50 µm) residual gaps in the geometry, so
-    # the FEM core is treated as solid ungapped ferrite.  This overestimates L_m
-    # by the missing gap reluctance.  We correct μ_r_initial by the ratio of
-    # PyOM's gapped vs. ungapped inductance for the same core/coil/operating
-    # point, which is a physically sound first-order approximation.
-    _gaps = mas["magnetic"]["core"]["functionalDescription"].get("gapping", [])
-    if _gaps:
-        import copy as _copy
-        _mag_gapped = mas["magnetic"]
-        _mag_ungapped = _copy.deepcopy(_mag_gapped)
-        _mag_ungapped["core"]["functionalDescription"]["gapping"] = []
-        try:
-            _L_gapped = float(
-                PyOM.calculate_inductance_from_number_turns_and_gapping(
-                    _mag_gapped["core"], _mag_gapped["coil"], op, {}
-                )
-            )
-            _L_ungapped = float(
-                PyOM.calculate_inductance_from_number_turns_and_gapping(
-                    _mag_ungapped["core"], _mag_ungapped["coil"], op, {}
-                )
-            )
-            if _L_ungapped > 0:
-                _gap_factor = _L_gapped / _L_ungapped
-                if 0.01 < _gap_factor < 1.0:
-                    core_props.mu_r_initial *= _gap_factor
-                    print(f"[core] Applied residual-gap correction: mu_r scaled by {_gap_factor:.4f} -> {core_props.mu_r_initial:.1f}")
-        except Exception as _e:
-            print(f"[core] Residual-gap correction skipped: {_e}")
+    # the FEM core is treated as solid ungapped ferrite. This overestimates L_m
+    # by the missing gap reluctance. We correct μ_r by L_gapped/L_ungapped where
+    # the ratio is computed from a magnetic-circuit reluctance model using the
+    # MAS gapping list + processedDescription.columns (previously we tried
+    # PyOM.calculate_inductance_from_number_turns_and_gapping but it reads
+    # processedDescription, not the gapping list, and returns the same value
+    # whether or not gapping is cleared — so the correction was a no-op).
+    _core_fd = mas["magnetic"]["core"]["functionalDescription"]
+    _gaps = _core_fd.get("gapping", [])
+    _pd = mas["magnetic"]["core"].get("processedDescription", {})
+    _ep = _pd.get("effectiveParameters", {})
+    _columns = _pd.get("columns", [])
+    if _gaps and _columns and _ep.get("effectiveLength") and _ep.get("effectiveArea"):
+        _l_e = float(_ep["effectiveLength"])
+        _A_e = float(_ep["effectiveArea"])
+        _mu_r = core_props.mu_r_initial
+        # Group gap reluctances (l/A, μ₀ drops out in the ratio) by column.
+        # Match gap → column by nearest x-coordinate; gaps on the same column
+        # are in series (sum l/A). Central column is in series with the rest;
+        # lateral columns are in parallel (reluctance = 1/Σ(1/R_i)).
+        def _col_idx(gap_coords):
+            gx = float(gap_coords[0]) if gap_coords else 0.0
+            best_i, best_d = 0, float("inf")
+            for i, col in enumerate(_columns):
+                cx = float((col.get("coordinates") or [0.0])[0])
+                d = abs(cx - gx)
+                if d < best_d:
+                    best_d, best_i = d, i
+            return best_i
+        _per_col: dict[int, float] = {}
+        for g in _gaps:
+            g_len = g.get("length")
+            g_area = g.get("area")
+            if g_len is None or not g_area or g_area <= 0:
+                continue
+            ci = _col_idx(g.get("coordinates"))
+            _per_col[ci] = _per_col.get(ci, 0.0) + float(g_len) / float(g_area)
+        # Combine per column: central = series, laterals = parallel.
+        _R_gap_central = 0.0
+        _R_gap_lateral_inv = 0.0
+        for ci, r in _per_col.items():
+            if ci < len(_columns) and _columns[ci].get("type") == "central":
+                _R_gap_central += r
+            elif r > 0:
+                _R_gap_lateral_inv += 1.0 / r
+        _R_gap_lateral = 1.0 / _R_gap_lateral_inv if _R_gap_lateral_inv > 0 else 0.0
+        _R_core = _l_e / (_mu_r * _A_e)
+        _R_total = _R_core + _R_gap_central + _R_gap_lateral
+        if _R_total > 0:
+            _gap_factor = _R_core / _R_total
+            if 0.001 < _gap_factor < 1.0:
+                core_props.mu_r_initial *= _gap_factor
+                print(f"[core] Residual-gap correction: μ_r × {_gap_factor:.4f} "
+                      f"→ {core_props.mu_r_initial:.1f} "
+                      f"(R_core={_R_core:.3e}, R_gap_c={_R_gap_central:.3e}, "
+                      f"R_gap_lat={_R_gap_lateral:.3e})")
 
     wire_field = mas["magnetic"]["coil"]["functionalDescription"][0]["wire"]
     wire_mat_name = None
