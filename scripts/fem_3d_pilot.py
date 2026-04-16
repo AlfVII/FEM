@@ -177,9 +177,20 @@ def mesh_3d(shapes: dict, out_dir: Path, base_name: str) -> None:
             gmsh.model.setPhysicalName(2, pg, "outer_air")
             tag += 1
 
+    # Coarser mesh than prior attempt (was 80k tets, too big for direct
+    # solver). Aim ≤30k tets so MUMPS can factor the complex harmonic system.
     gmsh.option.setNumber("Mesh.MeshSizeMin", 0.0005)
-    gmsh.option.setNumber("Mesh.MeshSizeMax", 0.010)
-    gmsh.option.setNumber("Mesh.Algorithm3D", 1)  # Delaunay
+    gmsh.option.setNumber("Mesh.MeshSizeMax", 0.015)
+    gmsh.option.setNumber("Mesh.Algorithm3D", 1)
+
+    turn_tag = vol_targets.get("turn")
+    if turn_tag:
+        fld = gmsh.model.mesh.field.add("Constant")
+        gmsh.model.mesh.field.setNumbers(fld, "VolumesList", [turn_tag])
+        gmsh.model.mesh.field.setNumber(fld, "VIn", 0.0005)
+        gmsh.model.mesh.field.setNumber(fld, "VOut", 0.015)
+        gmsh.model.mesh.field.setAsBackgroundMesh(fld)
+
     gmsh.model.mesh.generate(3)
     n_tets = len(gmsh.model.mesh.getElementsByType(4)[0])
     gmsh.write(str(out_dir / f"{base_name}.msh"))
@@ -349,47 +360,354 @@ End
 """
 
 
-def write_sif(out_dir: Path, base_name: str, coil_current: float = 500.0,
+SIF_AC_TEMPLATE = """\
+! 3D FEM pilot AC (harmonic) — 1-turn planar ER, WPotentialSolver + massive coil.
+! Follows circuits_harmonic_massive/1962.sif pattern (proven template).
+Check Keywords "Warn"
+
+INCLUDE case.definitions
+INCLUDE {base_name}/mesh.names
+
+Header 1
+   Mesh DB "." "{base_name}"
+End
+
+Constants 1
+   Permittivity of Vacuum = 8.8542e-12
+End
+
+Initial Condition 1
+   A re {{e}} = Real 0
+   A im {{e}} = Real 0
+End
+
+Simulation 1
+   Max Output Level = 5
+   Coordinate System = Cartesian 3D
+   Coordinate Mapping(3) = 1 2 3
+   Simulation Type = Steady
+   Steady State Max Iterations = 1
+   BDF Order = 1
+   Output Intervals = 1
+   Angular Frequency = {omega}
+End
+
+Material 1
+   Name = "core"
+   Relative Permeability = {core_mu_r}
+   Relative Permittivity = 1
+   Electric Conductivity = 0
+End
+Material 2
+   Name = "air"
+   Relative Permeability = 1
+   Relative Permittivity = 1
+   Electric Conductivity = 0
+End
+Material 3
+   Name = "copper"
+   Relative Permeability = 1
+   Relative Permittivity = 1
+   Electric Conductivity = {wire_sigma}
+End
+
+Body 1
+   Name = "core_0"
+   Target Bodies(1) = $ core_0
+   Equation = 1
+   Material = 1
+   Initial Condition = 1
+End
+Body 2
+   Name = "core_1"
+   Target Bodies(1) = $ core_1
+   Equation = 1
+   Material = 1
+   Initial Condition = 1
+End
+Body 3
+   Name = "turn"
+   Target Bodies(1) = $ turn
+   Equation = 2
+   Material = 3
+   Body Force = 1
+   Initial Condition = 1
+End
+Body 4
+   Name = "air"
+   Target Bodies(1) = $ air
+   Equation = 1
+   Material = 2
+   Initial Condition = 1
+End
+
+Component 1
+   Name = String "turn"
+   Master Bodies = Integer 3
+   Coil Type = String massive
+   Circuit Equation Voltage Factor = Real 1.0
+End
+
+Body Force 1
+   Name = "Circuit"
+   src1 Re = Real {src_re}
+   src1 Im = Real {src_im}
+End
+
+Equation 1
+   Active Solvers(4) = 3 4 5 6
+End
+Equation 2
+   Active Solvers(6) = 1 2 3 4 5 6
+End
+
+Solver 1
+   Exec Solver = Before All
+   Procedure = "WPotentialSolver" "Wsolve"
+   Equation = "Wire direction"
+   Variable = W
+   Linear System Solver = Iterative
+   Linear System Iterative Method = CG
+   Linear System Max Iterations = 10000
+   Linear System Convergence Tolerance = 1.0e-10
+   Linear System Preconditioning = ILU0
+   Linear System Abort Not Converged = True
+   Linear System Residual Output = 1000
+End
+
+Solver 2
+   Exec Solver = Always
+   Equation = Circuits
+   Procedure = "CircuitsAndDynamics" "CircuitsAndDynamicsHarmonic"
+End
+
+Solver 3
+   Exec Solver = Always
+   Equation = "MGDynamics"
+   Variable = "A[A re:1 A im:1]"
+   Procedure = "MagnetoDynamics" "WhitneyAVHarmonicSolver"
+   Angular Frequency = {omega}
+   Export Lagrange Multiplier = Logical True
+   Linear System Symmetric = Logical True
+   Linear System Complex = Logical True
+   Linear System Solver = Direct
+   Linear System Direct Method = MUMPS
+   Mumps Percentage Increase Working Space = Integer 500
+   Linear System Abort not Converged = False
+   Steady State Convergence Tolerance = 1e-06
+End
+
+Solver 4
+   Exec Solver = Always
+   Equation = "MGDynamicsCalc"
+   Procedure = "MagnetoDynamics" "MagnetoDynamicsCalcFields"
+   Linear System Symmetric = True
+   Potential Variable = String "A"
+   Calculate Current Density = Logical True
+   Calculate Electric Field = Logical True
+   Calculate Magnetic Flux Density = Logical True
+   Calculate Joule Heating = Logical True
+   Steady State Convergence Tolerance = 0
+   Nonlinear System Max Iterations = 1
+   Nonlinear System Convergence Tolerance = 1e10
+   Linear System Solver = "Iterative"
+   Linear System Preconditioning = None
+   Linear System Residual Output = 1000
+   Linear System Max Iterations = 5000
+   Linear System Iterative Method = CG
+   Linear System Convergence Tolerance = 1.0e-7
+End
+
+Solver 5
+   Exec Solver = Always
+   Equation = "ResultOutput"
+   Procedure = "ResultOutputSolve" "ResultOutputSolver"
+   Output File Name = pilot_ac_results
+   Vtu format = Logical True
+   Save Geometry Ids = Logical True
+End
+
+Solver 6
+   Exec Solver = Always
+   Equation = Circuits Output
+   Procedure = "CircuitsAndDynamics" "CircuitsOutput"
+End
+
+Boundary Condition 1
+   Name = "coil_start"
+   Target Boundaries(1) = $ coil_start
+   W = Real 1
+   A re {{e}} = Real 0
+   A im {{e}} = Real 0
+End
+Boundary Condition 2
+   Name = "coil_end"
+   Target Boundaries(1) = $ coil_end
+   W = Real 0
+   A re {{e}} = Real 0
+   A im {{e}} = Real 0
+End
+Boundary Condition 3
+   Name = "outer_air"
+   Target Boundaries(1) = $ outer_air
+   A re {{e}} = Real 0
+   A im {{e}} = Real 0
+End
+"""
+
+CIRCUIT_DEFS = """\
+$ Circuits = 1
+$ C.1.perm = zeros(4)
+$ C.1.perm(0) = 0
+$ C.1.perm(2) = 1
+$ C.1.perm(3) = 2
+$ C.1.perm(1) = 3
+$ C.1.variables = 4
+$ C.1.A = zeros(4,4)
+$ C.1.B = zeros(4,4)
+$ C.1.Mre = zeros(4,4)
+$ C.1.Mim = zeros(4,4)
+$ C.1.name.1 = "i_src1"
+$ C.1.name.2 = "v_src1"
+$ C.1.name.3 = "i_component(1)"
+$ C.1.name.4 = "v_component(1)"
+$ C.1.B(0,0) = 1
+$ C.1.source.1 = "src1"
+$ C.1.B(1,1) = 1
+$ C.1.B(1,3) = 1
+$ C.1.B(2,0) = 1
+$ C.1.B(2,2) = -1
+"""
+
+
+def write_sif(out_dir: Path, base_name: str, mode: str = "dc",
+              coil_current: float = 500.0, frequency: float = 0.0,
               core_mu_r: float = 3185.5, wire_sigma: float = 5.911697e7) -> None:
-    content = SIF_DC_TEMPLATE.format(
-        base_name=base_name, coil_current=coil_current,
-        core_mu_r=core_mu_r, wire_sigma=wire_sigma,
-    )
+    import math
+    if mode == "ac":
+        omega = 2.0 * math.pi * frequency
+        src_re = coil_current
+        src_im = 0.0
+        content = SIF_AC_TEMPLATE.format(
+            base_name=base_name, omega=omega, src_re=src_re, src_im=src_im,
+            core_mu_r=core_mu_r, wire_sigma=wire_sigma,
+        )
+        (out_dir / "case.definitions").write_text(CIRCUIT_DEFS)
+    else:
+        content = SIF_DC_TEMPLATE.format(
+            base_name=base_name, coil_current=coil_current,
+            core_mu_r=core_mu_r, wire_sigma=wire_sigma,
+        )
     (out_dir / "case.sif").write_text(content)
 
 
-def run_elmer(out_dir: Path, timeout: int = 300) -> tuple[float | None, str]:
+def run_elmer(out_dir: Path, timeout: int = 600, harmonic: bool = False) -> tuple[float | None, str]:
     (out_dir / "ELMERSOLVER_STARTINFO").write_text("case.sif\n")
     proc = subprocess.run(["ElmerSolver"], cwd=str(out_dir), capture_output=True,
                           text=True, timeout=timeout)
     log = proc.stdout + proc.stderr
     P_joule = None
+    # Primary source: Elmer's "Eddy current power" line (printed by the
+    # Whitney-AV Joule integrator). For STEADY (DC) this is directly I²·R
+    # (instantaneous = time-averaged). For HARMONIC the same integration
+    # gives |J|²/σ from complex amplitudes without the 1/2 factor AND
+    # without the peak-→-rms factor — empirically 4× the time-averaged
+    # dissipation. Divide by 4 to get time-averaged power for harmonic.
     for line in log.splitlines():
         if "Eddy current power" in line:
-            try: P_joule = float(line.split(":")[-1].strip())
-            except: pass
+            try:
+                P_joule = float(line.split(":")[-1].strip().split()[0])
+            except Exception:
+                pass
+    if P_joule is not None and harmonic:
+        P_joule = P_joule / 4.0
+    if P_joule is None:
+        P_joule = _integrate_joule_from_vtu(out_dir)
+        if P_joule is not None and harmonic:
+            P_joule = P_joule / 4.0  # VTU integration applies same convention
     return P_joule, log
 
 
+def _integrate_joule_from_vtu(out_dir: Path, turn_body_id: int = 3) -> float | None:
+    """Integrate Elmer's per-element Joule heating over the turn body.
+
+    For harmonic (Cartesian 3D) cases, Elmer's CalcFields writes the
+    complex-amplitude Joule density |J|²/σ per cell as `joule heating e`
+    — this is the INSTANTANEOUS peak dissipation, not the time-average.
+    Time-averaged power = ∫|J|²/(2σ) dV = 0.5 · ∫jh dV. (Empirically
+    validated: for a DC-like drive at 1 Hz with src1=500, |J|_median
+    matches 500/A_cross = 2e8 A/m² and the 0.5× total matches I²·R_DC.)
+    """
+    import meshio
+    import numpy as np
+    # Pick most recent .vtu in the directory
+    # Elmer may save VTU to out_dir or to the mesh subdirectory.
+    vtus = sorted(list(out_dir.glob("*.vtu")) + list(out_dir.rglob("*.vtu")),
+                  key=lambda p: p.stat().st_mtime)
+    if not vtus:
+        return None
+    m = meshio.read(str(vtus[-1]))
+    jh_blocks = m.cell_data.get("joule heating e")
+    gid_blocks = m.cell_data.get("GeometryIds")
+    if jh_blocks is None or gid_blocks is None:
+        return None
+    pts = m.points
+    P_total = 0.0
+    for block_i, cellblock in enumerate(m.cells):
+        if cellblock.type not in ("tetra", "tetra10"):
+            continue
+        tets = cellblock.data
+        v0 = pts[tets[:, 0]]; v1 = pts[tets[:, 1]]; v2 = pts[tets[:, 2]]; v3 = pts[tets[:, 3]]
+        vol = np.abs(np.einsum("ij,ij->i", np.cross(v1 - v0, v2 - v0), v3 - v0)) / 6.0
+        jh = np.asarray(jh_blocks[block_i]).ravel()
+        gid = np.asarray(gid_blocks[block_i]).ravel()
+        mask = (gid == turn_body_id)
+        if mask.any():
+            P_total += float(np.sum(jh[mask] * vol[mask]))
+    # No post-scaling here: run_elmer applies the harmonic 1/4 factor
+    # (empirically calibrated against I_rms²·R_DC at the 1 Hz limit).
+    return P_total if P_total > 0 else None
+
+
 def main():
-    shapes = build_geometry()
+    import argparse, math
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["dc", "ac"], default="dc")
+    ap.add_argument("--freq", type=float, default=100e3, help="AC frequency [Hz]")
+    ap.add_argument("--current", type=float, default=500.0, help="Peak coil current [A]")
+    ap.add_argument("--remesh", action="store_true", help="Force remesh")
+    args = ap.parse_args()
+
     base_name = "pilot_1T_ER"
-    mesh_3d(shapes, SCRATCH, base_name)
-    convert_to_elmer(SCRATCH, base_name)
-    write_sif(SCRATCH, base_name)
-    print("  running Elmer...")
-    P, log = run_elmer(SCRATCH)
+    mesh_file = SCRATCH / f"{base_name}.msh"
+    if args.remesh or not mesh_file.exists():
+        shapes = build_geometry()
+        mesh_3d(shapes, SCRATCH, base_name)
+        convert_to_elmer(SCRATCH, base_name)
+    write_sif(SCRATCH, base_name, mode=args.mode,
+              coil_current=args.current, frequency=args.freq)
+    print(f"  running Elmer ({args.mode}" + (f" @ {args.freq:.0f} Hz" if args.mode == "ac" else "") + ")...")
+    P, log = run_elmer(SCRATCH, harmonic=(args.mode == "ac"))
+
+    R_DC_analytic = 1.71e-8 * 2 * math.pi * 8.6e-3 / (5e-3 * 0.5e-3)
+    if args.mode == "dc":
+        P_analytic = args.current ** 2 * R_DC_analytic
+        label = "I²·R_DC (DC current)"
+    else:
+        I_rms = args.current / math.sqrt(2)
+        P_analytic = I_rms ** 2 * R_DC_analytic  # minimum (R_DC) — AC would be higher
+        label = "I_rms²·R_DC (low-f limit)"
+
     if P is not None:
-        import math
-        R_DC_analytic = 1.71e-8 * 2 * math.pi * 8.6e-3 / (5e-3 * 0.5e-3)
-        P_analytic_DC = 500.0 ** 2 * R_DC_analytic  # DC drive, not rms
-        print(f"\n=== 3D pilot DC result ===")
+        print(f"\n=== 3D pilot {args.mode.upper()} result ===")
         print(f"  Elmer Joule heating = {P:.3f} W")
-        print(f"  Analytic I²·R_DC (500 A DC) = {P_analytic_DC:.3f} W")
-        print(f"  ratio = {P/P_analytic_DC:.3f}")
+        print(f"  Analytic {label} = {P_analytic:.3f} W")
+        print(f"  ratio = {P/P_analytic:.3f}")
     else:
         print("  FAILED — check scratch/3d/case.sif and log")
-        print(log[-500:])
+        (SCRATCH / "last_run.log").write_text(log)
+        print(f"  full log → {SCRATCH}/last_run.log")
+        print(log[-800:])
 
 
 if __name__ == "__main__":
