@@ -133,13 +133,15 @@ def build_and_run(
     # 4a) Main solve: OP-assignment excitation.
     case = _make_case(role_polarity_override=None)
     sif_path = work_dir / "case.sif"
-    # Any Cartesian 2D run routes through the stranded (σ=0) writer because the
-    # massive CircuitsAndDynamics path produces a rank-deficient circuit matrix
-    # with many (plus/minus, inner/outer) bodies — ZMUMPS fails with INFO(1)=-10.
-    # postprocess.py then reconstructs per-body eddy losses analytically from
-    # 0.5·σ·ω²·|A − <A>|² using the correct copper σ. Applies to toroids (XY
-    # annulus) and to rectangular-post E-cores (solve_full routes both here).
-    _use_stranded = _coord_sys.lower().startswith("cartesian")
+    # Use massive-conductor (CircuitsAndDynamics) everywhere by default — it
+    # resolves skin+proximity effects inside each conductor natively, giving
+    # physically correct AC losses. The legacy stranded path (σ=0 + analytic
+    # 0.5·σω²|A−<A>|² in postprocess) only works for δ >> conductor thickness
+    # and blows up as f² at higher frequencies. Keep a fallback flag in case
+    # a specific geometry produces a rank-deficient ZMUMPS system.
+    import os as _os
+    _force_stranded = _os.environ.get("FEM_FORCE_STRANDED") == "1"
+    _use_stranded = _force_stranded
     if _use_stranded:
         sif_body_ids = write_sif_stranded_harmonic(case, sif_path, turn_area_by_role)
     else:

@@ -85,7 +85,25 @@ def build_mesh(
 
     omega = 2.0 * math.pi * frequency
     skin_depth = math.sqrt(2.0 / (omega * MU0 * wire_sigma))
-    first_layer = skin_depth / 3.0
+    # Mesh must also resolve the conductor's smallest cross-section dimension
+    # (foil thickness in planar). Otherwise at low frequency, where skin_depth
+    # >> foil, we'd get ≤1 element through the foil and the harmonic solver
+    # under-integrates |J|²/σ → P_cu tiny. Cap at h_min/4 so we always have
+    # at least 4 elements across the thinnest dimension.
+    min_cond_dim = math.inf
+    for tf in tagged_faces:
+        if tf.role != "turn":
+            continue
+        bb = tf.face.BoundingBox()
+        dx = bb.xmax - bb.xmin
+        dy = bb.ymax - bb.ymin
+        if dx > 0:
+            min_cond_dim = min(min_cond_dim, dx)
+        if dy > 0:
+            min_cond_dim = min(min_cond_dim, dy)
+    if not math.isfinite(min_cond_dim):
+        min_cond_dim = skin_depth  # fallback
+    first_layer = min(skin_depth / 3.0, min_cond_dim / 4.0)
 
     gmsh.initialize(["-nopopup"])
     gmsh.option.setNumber("General.Terminal", 0)

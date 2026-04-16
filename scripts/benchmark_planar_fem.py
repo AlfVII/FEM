@@ -2,6 +2,7 @@
 import copy
 import json
 import math
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -256,17 +257,15 @@ def run_case(test):
                 is_toroidal=False,
             )
 
-            # P_cu has two parts:
-            #   1. DC conduction (I_rms² · R_DC) — not captured by Elmer's
-            #      stranded bSolver at finite frequency either; it models the
-            #      AC-excess eddy loss over a σ=0 conductor. We add R_DC
-            #      analytically so low-f limit equals the DC conduction loss.
-            #   2. AC-excess eddy from Elmer.
-            # R_DC per LOOP = ρ·L_loop/A where L_loop = 2·component_depth (two
-            # bars in series) and A = face area of ONE bar. Summing per face
-            # would double-count.
+            # With massive-conductor (CircuitsAndDynamics) formulation, Elmer
+            # resolves the full current distribution inside each conductor
+            # (DC + skin + proximity) and reports the total Joule loss. Do not
+            # add R_DC analytically — it's already included in elmer.P_cu.
+            # (If FEM_FORCE_STRANDED=1 is set to work around a singular circuit
+            # matrix, the low-f limit will be wrong and I²R_DC must be added
+            # externally — we do that below for completeness.)
             from collections import defaultdict
-            _loop_R = defaultdict(float)  # key = (winding, index) → R_loop
+            _loop_R = defaultdict(float)
             _loop_npar = {}
             for tf in faces:
                 if tf.role != "turn":
@@ -282,10 +281,11 @@ def run_case(test):
                 R_DC_total += _Rloop / max(_loop_npar[_k], 1)
             I_rms = I_peak2 / math.sqrt(2)
             P_DC = I_rms * I_rms * R_DC_total
-            P_cu_total = P_DC + elmer_res.P_cu
+            _force_stranded = os.environ.get("FEM_FORCE_STRANDED") == "1"
+            P_cu_total = (P_DC + elmer_res.P_cu) if _force_stranded else elmer_res.P_cu
 
-            print(f"  f={freq:>10} Hz  P_DC={P_DC:>10.3f} W  "
-                  f"P_eddy={elmer_res.P_cu:>12.3f} W  "
+            print(f"  f={freq:>10} Hz  P_DC_ref={P_DC:>8.3f} W  "
+                  f"P_elmer={elmer_res.P_cu:>12.3f} W  "
                   f"P_total={P_cu_total:>12.3f} W  "
                   f"L_m={elmer_res.L_m*1e6:.3f} µH")
             results.append((freq, P_cu_total))
