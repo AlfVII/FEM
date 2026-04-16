@@ -96,7 +96,16 @@ def build_geometry() -> dict:
     return {"core_0": cores[0], "core_1": cores[1], "turn": turn_open, "air": air}
 
 
-def mesh_3d(shapes: dict, out_dir: Path, base_name: str) -> None:
+def _skin_depth(frequency: float, sigma: float = 5.911697e7) -> float:
+    """Copper skin depth δ = √(2/(ωμσ)) [m]."""
+    import math
+    MU0 = 4.0e-7 * math.pi
+    omega = 2.0 * math.pi * max(frequency, 1.0)
+    return math.sqrt(2.0 / (omega * MU0 * sigma))
+
+
+def mesh_3d(shapes: dict, out_dir: Path, base_name: str,
+            foil_size: float = 0.0005) -> None:
     """Write .msh for all shapes with physical groups for volumes + coil/outer surfaces."""
     out_dir.mkdir(parents=True, exist_ok=True)
     for name, shape in shapes.items():
@@ -177,19 +186,35 @@ def mesh_3d(shapes: dict, out_dir: Path, base_name: str) -> None:
             gmsh.model.setPhysicalName(2, pg, "outer_air")
             tag += 1
 
-    # Coarser mesh than prior attempt (was 80k tets, too big for direct
-    # solver). Aim ≤30k tets so MUMPS can factor the complex harmonic system.
-    gmsh.option.setNumber("Mesh.MeshSizeMin", 0.0005)
+    # Mesh size inside the foil is controlled by `foil_size` — caller sets
+    # this to ~δ/2 at the highest intended frequency. Outside, use a much
+    # larger size to keep total tet count bounded.
+    gmsh.option.setNumber("Mesh.MeshSizeMin", foil_size)
     gmsh.option.setNumber("Mesh.MeshSizeMax", 0.015)
     gmsh.option.setNumber("Mesh.Algorithm3D", 1)
 
     turn_tag = vol_targets.get("turn")
     if turn_tag:
-        fld = gmsh.model.mesh.field.add("Constant")
-        gmsh.model.mesh.field.setNumbers(fld, "VolumesList", [turn_tag])
-        gmsh.model.mesh.field.setNumber(fld, "VIn", 0.0005)
-        gmsh.model.mesh.field.setNumber(fld, "VOut", 0.015)
-        gmsh.model.mesh.field.setAsBackgroundMesh(fld)
+        # Fine size inside the foil
+        fld_in = gmsh.model.mesh.field.add("Constant")
+        gmsh.model.mesh.field.setNumbers(fld_in, "VolumesList", [turn_tag])
+        gmsh.model.mesh.field.setNumber(fld_in, "VIn", foil_size)
+        gmsh.model.mesh.field.setNumber(fld_in, "VOut", 0.015)
+        # Distance-based transition around the foil so nearby tets aren't
+        # abruptly 30× larger than foil tets — avoids poorly-shaped elements.
+        surf_list = [s for d, s in gmsh.model.getBoundary([(3, turn_tag)], oriented=False, recursive=False)]
+        dist = gmsh.model.mesh.field.add("Distance")
+        gmsh.model.mesh.field.setNumbers(dist, "SurfacesList", surf_list)
+        gmsh.model.mesh.field.setNumber(dist, "Sampling", 200)
+        thr = gmsh.model.mesh.field.add("Threshold")
+        gmsh.model.mesh.field.setNumber(thr, "InField", dist)
+        gmsh.model.mesh.field.setNumber(thr, "SizeMin", foil_size * 2)
+        gmsh.model.mesh.field.setNumber(thr, "SizeMax", 0.015)
+        gmsh.model.mesh.field.setNumber(thr, "DistMin", 0.0)
+        gmsh.model.mesh.field.setNumber(thr, "DistMax", 0.005)  # 5 mm transition
+        mn = gmsh.model.mesh.field.add("Min")
+        gmsh.model.mesh.field.setNumbers(mn, "FieldsList", [fld_in, thr])
+        gmsh.model.mesh.field.setAsBackgroundMesh(mn)
 
     gmsh.model.mesh.generate(3)
     n_tets = len(gmsh.model.mesh.getElementsByType(4)[0])
@@ -490,9 +515,15 @@ Solver 3
    Export Lagrange Multiplier = Logical True
    Linear System Symmetric = Logical True
    Linear System Complex = Logical True
-   Linear System Solver = Direct
+   Linear System Solver = {solver}
    Linear System Direct Method = MUMPS
    Mumps Percentage Increase Working Space = Integer 500
+   Linear System Iterative Method = BicgstabL
+   Linear System Preconditioning = Circuit
+   Linear System Convergence Tolerance = 1e-6
+   Linear System Max Iterations = 20000
+   Linear System Residual Output = 500
+   BicgStabL Polynomial Degree = 4
    Linear System Abort not Converged = False
    Steady State Convergence Tolerance = 1e-06
 End
@@ -582,7 +613,8 @@ $ C.1.B(2,2) = -1
 
 def write_sif(out_dir: Path, base_name: str, mode: str = "dc",
               coil_current: float = 500.0, frequency: float = 0.0,
-              core_mu_r: float = 3185.5, wire_sigma: float = 5.911697e7) -> None:
+              core_mu_r: float = 3185.5, wire_sigma: float = 5.911697e7,
+              solver: str = "Direct") -> None:
     import math
     if mode == "ac":
         omega = 2.0 * math.pi * frequency
@@ -590,7 +622,7 @@ def write_sif(out_dir: Path, base_name: str, mode: str = "dc",
         src_im = 0.0
         content = SIF_AC_TEMPLATE.format(
             base_name=base_name, omega=omega, src_re=src_re, src_im=src_im,
-            core_mu_r=core_mu_r, wire_sigma=wire_sigma,
+            core_mu_r=core_mu_r, wire_sigma=wire_sigma, solver=solver,
         )
         (out_dir / "case.definitions").write_text(CIRCUIT_DEFS)
     else:
@@ -676,16 +708,26 @@ def main():
     ap.add_argument("--freq", type=float, default=100e3, help="AC frequency [Hz]")
     ap.add_argument("--current", type=float, default=500.0, help="Peak coil current [A]")
     ap.add_argument("--remesh", action="store_true", help="Force remesh")
+    ap.add_argument("--foil-size", type=float, default=None,
+                    help="Target mesh size [m] inside the foil. Default: δ/2 at --freq.")
+    ap.add_argument("--solver", choices=["Direct", "Iterative"], default="Direct")
     args = ap.parse_args()
+
+    if args.foil_size is None:
+        # Default: half the skin depth at the requested frequency, capped to
+        # [50 µm, 500 µm] so we don't mesh too aggressively at extremes.
+        args.foil_size = max(5e-5, min(5e-4, _skin_depth(args.freq) / 2.0))
 
     base_name = "pilot_1T_ER"
     mesh_file = SCRATCH / f"{base_name}.msh"
     if args.remesh or not mesh_file.exists():
         shapes = build_geometry()
-        mesh_3d(shapes, SCRATCH, base_name)
+        mesh_3d(shapes, SCRATCH, base_name, foil_size=args.foil_size)
         convert_to_elmer(SCRATCH, base_name)
+        print(f"  foil mesh size = {args.foil_size*1e6:.1f} µm (δ @ {args.freq:.0f} Hz = {_skin_depth(args.freq)*1e6:.1f} µm)")
     write_sif(SCRATCH, base_name, mode=args.mode,
-              coil_current=args.current, frequency=args.freq)
+              coil_current=args.current, frequency=args.freq,
+              solver=args.solver)
     print(f"  running Elmer ({args.mode}" + (f" @ {args.freq:.0f} Hz" if args.mode == "ac" else "") + ")...")
     P, log = run_elmer(SCRATCH, harmonic=(args.mode == "ac"))
 
