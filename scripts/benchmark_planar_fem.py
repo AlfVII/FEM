@@ -178,24 +178,41 @@ def run_case(test):
             wire_mat = load_wire_material(wire_mat_name) if isinstance(wire_mat_name, str) else None
             wire_props = resolve_wire(wire_mat, temperature)
 
-            # Geometry + mesh (Cartesian 2D)
+            # Decide coordinate system from core geometry:
+            #   - round center column (planar ER, ETD, PQ, …) → axisymmetric (RZ)
+            #     Each turn is a true annulus around the post; Cartesian would
+            #     otherwise break it into a ±x racetrack and trigger a rank-
+            #     deficient ZMUMPS circuit matrix on multi-turn designs.
+            #   - rectangular center column (planar E) → Cartesian 2D (racetrack).
+            _cols = (loaded["magnetic"]["core"].get("processedDescription") or {}).get("columns") or []
+            _center_col = next((c for c in _cols if c.get("type") == "central"), None)
+            _col_shape = (_center_col or {}).get("shape", "").lower()
+            axi = _col_shape == "round"
+            coord_sys = "Axi Symmetric" if axi else "Cartesian"
+
+            # Geometry
             tagged = build_tagged_solids(loaded, include_bobbin=False)
-            # Compute component_depth from turn 3D bbox z-span (see comment above).
-            _z_lo, _z_hi = float("inf"), float("-inf")
-            for _ts in tagged:
-                if _ts.role != "turn":
-                    continue
-                _b = _ts.workplane.val().BoundingBox()
-                _z_lo = min(_z_lo, _b.zmin)
-                _z_hi = max(_z_hi, _b.zmax)
-            component_depth = (_z_hi - _z_lo) if _z_hi > _z_lo else 0.0
-            if component_depth <= 0:
-                # Fallback: half-perimeter estimate from MAS
-                _Lmean = sum(t.get("length", 0.0) for t in turns) / max(len(turns), 1)
-                component_depth = 0.5 * _Lmean
-            print(f"  [depth] component_depth = {component_depth*1000:.2f} mm "
-                  f"(turn z-span)")
-            faces = section_solids_xy(tagged, axisymmetric=False)
+            if axi:
+                # Axisymmetric: component_depth irrelevant — revolved by 2πr.
+                component_depth = 1.0
+                print(f"  [coord] Axi Symmetric (round center column)")
+            else:
+                # Cartesian 2D component_depth = turn 3D bbox z-span (half
+                # perimeter). Using full perimeter would double every
+                # conductor's volume and inflate both R_DC and AC losses 2×.
+                _z_lo, _z_hi = float("inf"), float("-inf")
+                for _ts in tagged:
+                    if _ts.role != "turn":
+                        continue
+                    _b = _ts.workplane.val().BoundingBox()
+                    _z_lo = min(_z_lo, _b.zmin)
+                    _z_hi = max(_z_hi, _b.zmax)
+                component_depth = (_z_hi - _z_lo) if _z_hi > _z_lo else 0.0
+                if component_depth <= 0:
+                    _Lmean = sum(t.get("length", 0.0) for t in turns) / max(len(turns), 1)
+                    component_depth = 0.5 * _Lmean
+                print(f"  [coord] Cartesian  component_depth = {component_depth*1000:.2f} mm")
+            faces = section_solids_xy(tagged, axisymmetric=axi)
 
             gap_refinements = []
             core_fd = loaded["magnetic"]["core"]["functionalDescription"]
@@ -212,7 +229,7 @@ def run_case(test):
                 output_dir=ROOT / "scratch",
                 base_name=f"solve_{test['name']}_{freq}",
                 gap_refinements=gap_refinements,
-                axisymmetric=False,
+                axisymmetric=axi,
             )
 
             winding_names = [w["name"] for w in loaded["magnetic"]["coil"]["functionalDescription"]]
@@ -228,14 +245,17 @@ def run_case(test):
             for tf in faces:
                 if tf.role != "turn":
                     continue
-                # Each planar/racetrack turn gives TWO sub-faces at ±x (the two
-                # straight bars of the racetrack). Split into _plus / _minus so
-                # run_elmer drives +I on one side and −I on the other, matching
-                # the physical current loop.
-                _bb = tf.face.BoundingBox()
-                _cx = 0.5 * (_bb.xmin + _bb.xmax)
-                _suffix = "plus" if _cx >= 0 else "minus"
-                key = f"turn_{tf.winding or 'w'}_{tf.index}_{_suffix}"
+                if axi:
+                    # Axisymmetric: each turn is a single annulus face (x >= 0).
+                    key = f"turn_{tf.winding or 'w'}_{tf.index}_plus"
+                else:
+                    # Cartesian: racetrack gives TWO sub-faces at ±x. Split into
+                    # _plus / _minus so run_elmer drives +I on one side and −I
+                    # on the other, matching the physical current loop.
+                    _bb = tf.face.BoundingBox()
+                    _cx = 0.5 * (_bb.xmin + _bb.xmax)
+                    _suffix = "plus" if _cx >= 0 else "minus"
+                    key = f"turn_{tf.winding or 'w'}_{tf.index}_{_suffix}"
                 turn_area_by_role[key] = turn_area_by_role.get(key, 0.0) + tf.face.Area()
                 turn_polarity_by_role[key] = winding_polarity.get(tf.winding or "", 1.0)
                 turn_n_parallels_by_role[key] = n_parallels_by_winding.get(tf.winding or "", 1)
@@ -253,7 +273,7 @@ def run_case(test):
                 component_depth=component_depth,
                 work_dir=work_dir,
                 temperature=temperature,
-                coordinate_system="Cartesian",
+                coordinate_system=coord_sys,
                 is_toroidal=False,
             )
 
@@ -274,7 +294,15 @@ def run_case(test):
                 if _A <= 0:
                     continue
                 _key = (tf.winding or "", tf.index)
-                _loop_R[_key] += (1.0 / wire_props.sigma) * component_depth / _A
+                if axi:
+                    # Axi: one annulus face per turn. R = ρ·(2π·r_c)/A_face.
+                    _bb = tf.face.BoundingBox()
+                    _r_c = 0.5 * (_bb.xmin + _bb.xmax)
+                    _loop_R[_key] = (1.0 / wire_props.sigma) * (2.0 * math.pi * _r_c) / _A
+                else:
+                    # Cartesian racetrack: 2 faces (±x), each half-perimeter
+                    # long, in series. Sum per-face ρ·component_depth/A.
+                    _loop_R[_key] += (1.0 / wire_props.sigma) * component_depth / _A
                 _loop_npar[_key] = n_parallels_by_winding.get(tf.winding or "", 1)
             R_DC_total = 0.0
             for _k, _Rloop in _loop_R.items():
