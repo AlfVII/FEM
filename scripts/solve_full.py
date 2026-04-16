@@ -1,6 +1,7 @@
 """End-to-end driver: MAS -> mesh -> Elmer harmonic solve -> print 5 params."""
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -11,7 +12,7 @@ sys.path.insert(0, "/home/alf/OpenMagnetics/MVB/src")
 from PyOpenMagnetics import PyOpenMagnetics as PyOM
 from fem_mas.mas_loader import load_mas, load_core_material, load_wire_material, is_planar
 from fem_mas.geometry import build_tagged_solids
-from fem_mas.section2d import section_solids_xy
+from fem_mas.section2d import section_solids_xy, section_solids_rz
 from fem_mas.meshing import build_mesh
 from fem_mas.materials import resolve_core, resolve_wire
 from fem_mas.run_elmer import build_and_run, build_and_run_transient
@@ -27,13 +28,21 @@ def main() -> None:
                         help="Number of periods to simulate (last saved); default 2")
     parser.add_argument("--steps", type=int, default=100,
                         help="Timesteps per period; default 100")
+    parser.add_argument("--work-dir", type=str, default=None,
+                        help="Elmer working directory (default: scratch/elmer)")
+    parser.add_argument("--base-name", type=str, default="solve",
+                        help="Base name for mesh files (default: solve)")
     args = parser.parse_args()
     mas_path = Path(args.mas)
     print(f"[solve] MAS = {mas_path}")
 
     # Read topology from raw MAS; PyOM.process_inputs may reclassify it.
-    with open(mas_path) as f:
-        raw_mas = json.load(f)
+    try:
+        with open(mas_path) as f:
+            raw_mas = json.load(f)
+    except UnicodeDecodeError:
+        with open(mas_path, encoding="latin-1") as f:
+            raw_mas = json.load(f)
     topology = raw_mas.get("inputs", {}).get("designRequirements", {}).get("topology", "")
 
     # Check whether voltage signals are real (present in raw MAS) or synthesized
@@ -161,12 +170,35 @@ def main() -> None:
     tagged = build_tagged_solids(mas, include_bobbin=False)
     core_type = mas["magnetic"]["core"]["functionalDescription"].get("type", "").lower()
     is_toroidal = core_type == "toroidal"
+    # Phase 2 WIP: RZ axisymmetric path is implemented end-to-end but the
+    # physics is wrong — Elmer's A_φ axisymmetric solver treats the sectioned
+    # turn faces as poloidal ring conductors (J_φ). A real toroid winding
+    # carries axial current (J_z) up the inner leg and down the outer leg,
+    # producing a toroidal B_φ field. Correct modelling needs a different
+    # Elmer formulation (e.g. axisymmetric-toroidal / H_φ scalar). For now
+    # the default stays on the legacy XY-annulus. Set FEM_TOROID_MODE=rz to
+    # force the (currently non-physical) RZ path for experimentation.
+    toroid_mode = os.environ.get("FEM_TOROID_MODE", "xy").lower()
+    use_rz_toroid = is_toroidal and toroid_mode == "rz"
+    # For all downstream code (meshing split, Elmer writer, stack multiplier,
+    # R_DC computation) the RZ toroid behaves like a planar axisymmetric case:
+    # massive-conductor SIF writer, proper 2πr integration, stacked cores
+    # captured geometrically in the y=0 slice. Only the legacy XY path still
+    # sets is_toroidal_xy = True.
+    is_toroidal_xy = is_toroidal and not use_rz_toroid
     if is_toroidal:
-        raise NotImplementedError(
-            "TODO: 2D planar/axisymmetric solve does not support toroidal cores. "
-            "A true 3D model (in progress) is required for accurate toroid simulation."
+        print(f"[toroid] mode = {'RZ axisymmetric' if use_rz_toroid else 'XY annulus (legacy)'}")
+    # Shrink turn faces only for XY toroids (where tight multilayer windings
+    # have near-touching wires that OCC fragment merges). RZ builds ring
+    # primitives directly from MAS coords — no fragment risk.
+    if use_rz_toroid:
+        faces = section_solids_rz(tagged, mas)
+    else:
+        faces = section_solids_xy(
+            tagged,
+            axisymmetric=not is_toroidal_xy,
+            turn_shrink=0.98 if is_toroidal_xy else 1.0,
         )
-    faces = section_solids_xy(tagged, axisymmetric=not is_toroidal)
 
     # Extract air-gap coordinates for local mesh refinement (fringing fields)
     gap_refinements: list[tuple[float, float, float]] = []
@@ -185,9 +217,10 @@ def main() -> None:
         frequency=frequency,
         wire_sigma=wire_props.sigma,
         output_dir=ROOT / "scratch",
-        base_name="solve",
+        base_name=args.base_name,
         gap_refinements=gap_refinements,
-        axisymmetric=not is_toroidal,
+        axisymmetric=not is_toroidal_xy,
+        toroid_rz_mode=use_rz_toroid,
     )
     print(f"[mesh] {mesh_diag.msh_path}  cond_elems={mesh_diag.conductor_elem_counts}")
     print(f"[mesh] roles -> tags: {list(mesh_diag.role_to_gmsh_tags)}")
@@ -218,9 +251,11 @@ def main() -> None:
     turn_area_by_role: dict[str, float] = {}
     turn_polarity_by_role: dict[str, float] = {}
     turn_n_parallels_by_role: dict[str, int] = {}
-    # For toroids: compute threshold from the sectioned core face inner/outer radii.
+    # For XY toroids: compute threshold from sectioned core face inner/outer radii.
+    # RZ path doesn't need this — ring-conductor sub-face identity is already
+    # encoded in TaggedFace.sub at section-emission time.
     toroid_r_threshold = None
-    if is_toroidal:
+    if is_toroidal_xy:
         core_faces = [f for f in faces if f.role == "core"]
         if core_faces:
             cf = core_faces[0].face
@@ -240,43 +275,119 @@ def main() -> None:
             toroid_r_threshold = 0.5 * (r_inner + r_outer)
             print(f"[toroid] r_inner={r_inner*1000:.3f} mm, r_outer={r_outer*1000:.3f} mm, threshold={toroid_r_threshold*1000:.3f} mm")
 
-    for tf in faces:
-        if tf.role != "turn":
-            continue
-        base = f"turn_{tf.winding or 'w'}_{tf.index}"
-        if is_toroidal:
-            # In planar 2D a toroidal turn is represented by two z-directed
-            # conductors: one at the inner radius, one at the outer radius.
-            # They must carry opposite currents to form a closed loop (see
-            # FEMM planar toroid tutorial: inner +I, outer -I).
-            bb = tf.face.BoundingBox()
-            cx = 0.5 * (bb.xmin + bb.xmax)
-            cy = 0.5 * (bb.ymin + bb.ymax)
-            r = math.hypot(cx, cy)
-            key = base + ("_inner" if r < toroid_r_threshold else "_outer")
-            pol = winding_polarity.get(tf.winding or "", 1.0)
-            # outer conductor gets opposite current to inner conductor
-            if key.endswith("_outer"):
-                pol = -pol
-        else:
+    if use_rz_toroid:
+        # RZ path: each turn TaggedFace is already labelled sub=0 (inner) or
+        # sub=1 (outer) by section_solids_rz, with multiplicity = number of
+        # physical MAS turns collapsed into that ring. Polarity encodes the
+        # mult so drive (I_body = I·pol) and flux integration (linkage = Σ pol·Φ)
+        # together produce the N²·L_1turn series inductance automatically.
+        for tf in faces:
+            if tf.role != "turn":
+                continue
+            wname = tf.winding or "w"
+            base = f"turn_{wname}_{tf.index}"
+            suffix = "_inner" if tf.sub == 0 else "_outer"
+            key = base + suffix
+            pol_w = winding_polarity.get(wname, 1.0)
+            leg_sign = +1.0 if tf.sub == 0 else -1.0
+            turn_area_by_role[key] = tf.face.Area()
+            turn_polarity_by_role[key] = pol_w * leg_sign * tf.multiplicity
+            turn_n_parallels_by_role[key] = n_parallels_by_winding.get(wname, 1)
+    elif is_toroidal_xy:
+        # Pair each turn's sub-faces as inner/outer PER TURN, not by a global
+        # radial threshold. For multilayer windings a global threshold
+        # misclassifies wires from the middle layer, breaking the closed-loop
+        # topology. Each turn typically has 2 sub-faces: the one with smaller
+        # radius becomes _inner, the larger becomes _outer, carrying +I/-I.
+        from collections import defaultdict
+        groups: dict[tuple[str, int], list] = defaultdict(list)
+        for tf in faces:
+            if tf.role != "turn":
+                continue
+            groups[(tf.winding or "w", tf.index)].append(tf)
+        for (wname, idx), subfaces in groups.items():
+            base = f"turn_{wname}_{idx}"
+            # Compute radius (from origin) of each sub-face centroid.
+            rs = []
+            for tf in subfaces:
+                bb = tf.face.BoundingBox()
+                cx = 0.5 * (bb.xmin + bb.xmax)
+                cy = 0.5 * (bb.ymin + bb.ymax)
+                rs.append((math.hypot(cx, cy), tf))
+            rs.sort(key=lambda x: x[0])
+            pol_w = winding_polarity.get(wname, 1.0)
+            # With 2 sub-faces: smaller r = inner (+pol_w), larger = outer (−pol_w).
+            # With 1 sub-face (degenerate): single body carries +pol_w.
+            # With >2: split at the median.
+            if len(rs) == 1:
+                key = base + "_inner"
+                turn_area_by_role[key] = rs[0][1].face.Area()
+                turn_polarity_by_role[key] = pol_w
+                turn_n_parallels_by_role[key] = n_parallels_by_winding.get(wname, 1)
+            else:
+                half = len(rs) // 2
+                for r_val, tf in rs[:half]:
+                    key = base + "_inner"
+                    turn_area_by_role[key] = turn_area_by_role.get(key, 0.0) + tf.face.Area()
+                    turn_polarity_by_role[key] = pol_w
+                    turn_n_parallels_by_role[key] = n_parallels_by_winding.get(wname, 1)
+                for r_val, tf in rs[half:]:
+                    key = base + "_outer"
+                    turn_area_by_role[key] = turn_area_by_role.get(key, 0.0) + tf.face.Area()
+                    turn_polarity_by_role[key] = -pol_w
+                    turn_n_parallels_by_role[key] = n_parallels_by_winding.get(wname, 1)
+    else:
+        for tf in faces:
+            if tf.role != "turn":
+                continue
+            base = f"turn_{tf.winding or 'w'}_{tf.index}"
             bb = tf.face.BoundingBox()
             cx = 0.5 * (bb.xmin + bb.xmax)
             key = base + ("_plus" if cx >= 0 else "_minus")
             pol = winding_polarity.get(tf.winding or "", 1.0)
-        turn_area_by_role[key] = turn_area_by_role.get(key, 0.0) + tf.face.Area()
-        turn_polarity_by_role[key] = pol
-        turn_n_parallels_by_role[key] = n_parallels_by_winding.get(tf.winding or "", 1)
+            turn_area_by_role[key] = turn_area_by_role.get(key, 0.0) + tf.face.Area()
+            turn_polarity_by_role[key] = pol
+            turn_n_parallels_by_role[key] = n_parallels_by_winding.get(tf.winding or "", 1)
 
     # Effective 3D depth of the section (the extent normal to the cut plane).
-    # We section on z=0 so depth is the z-span of the core; take from the 3D
-    # bbox of the largest core piece.
-    core_bbox_z_span = 0.0
+    # We section on z=0 so depth is the TOTAL z-span across all core pieces:
+    # stacked cores (e.g. two toroids at z=±h/2) count as one combined column
+    # of height 2h, not max(h)=h. Using max() here gave a factor-of-2 L error
+    # on cases like `toroidal_inductor_round_wire_multilayer.json`.
+    core_z_lo = math.inf
+    core_z_hi = -math.inf
     for ts in tagged:
         if ts.role != "core":
             continue
         b = ts.workplane.val().BoundingBox()
-        core_bbox_z_span = max(core_bbox_z_span, b.zmax - b.zmin)
+        core_z_lo = min(core_z_lo, b.zmin)
+        core_z_hi = max(core_z_hi, b.zmax)
+    core_bbox_z_span = (core_z_hi - core_z_lo) if core_z_hi > core_z_lo else 0.0
+    # RZ axisymmetric handles the 2πr integration in Elmer — no axial depth
+    # scaling needed. Only the legacy XY annulus (infinite-cylinder approx)
+    # multiplies by z-span.
+    if use_rz_toroid:
+        core_bbox_z_span = 1.0
     print(f"[depth] core z-span = {core_bbox_z_span*1000:.2f} mm")
+
+    # For stacked E-core arrangements (axisymmetric mode), the z=0 section
+    # only captures whichever single E-core happens to sit on the cut plane.
+    # The other stacked cores carry flux in parallel but are geometrically
+    # invisible to the 2D slice. We count distinct z-centers of half-set
+    # cores to get a parallel-stack multiplier that scales L, M, P_core.
+    # Toroidal cores don't need this — their XY-annulus slice captures the
+    # whole structure.
+    _core_geom = mas["magnetic"]["core"].get("geometricalDescription", [])
+    _half_set_zs = sorted({
+        round(float(g.get("coordinates", [0, 0, 0])[2]), 6)
+        for g in _core_geom
+        if g.get("type") == "half set"
+    })
+    core_stack_multiplier = float(max(len(_half_set_zs), 1))
+    if core_stack_multiplier > 1:
+        print(f"[stack] {len(_half_set_zs)} stacked E-core pairs at z="
+              f"{[round(z*1e3,1) for z in _half_set_zs]} mm "
+              f"→ L/P_core multiplier = {core_stack_multiplier}")
 
     # Decode the MAS waveform into time samples for the transient solver
     def _waveform_samples(signal: dict, n_samples: int) -> list[float]:
@@ -303,7 +414,7 @@ def main() -> None:
         return [I_DC + I_AC * _math.sin(2 * _math.pi * i / n_samples) for i in range(n_samples)]
 
     # Run Elmer
-    work_dir = ROOT / "scratch" / "elmer"
+    work_dir = Path(args.work_dir) if args.work_dir else ROOT / "scratch" / "elmer"
 
     if args.transient:
         # Build per-winding waveform samples
@@ -330,7 +441,7 @@ def main() -> None:
             I_peak=I_peak_transient,
             n_periods=args.periods,
             n_steps_per_period=args.steps,
-            is_toroidal=is_toroidal,
+            is_toroidal=is_toroidal_xy,
         )
         # Simple R_DC contribution (same as harmonic path)
         # For N parallel strands R_total = R_single / N; each TaggedSolid is
@@ -368,26 +479,52 @@ def main() -> None:
             Z_load=Z_load,
             topology=topology,
             primary_winding=winding_names[0],
-            is_toroidal=is_toroidal,
+            is_toroidal=is_toroidal_xy,
         )
         # Compose total P_cu: FEA result (AC-only) + I_DC² × R_DC
         # For N parallel strands R_total = R_single / N.
         R_DC_total = 0.0
-        for tf in faces:
-            if tf.role != "turn":
-                continue
-            bb = tf.face.BoundingBox()
-            r_avg = 0.5 * (bb.xmin + bb.xmax)
-            length = 2.0 * 3.141592653589793 * r_avg
-            A_wire = tf.face.Area()
-            n_par = n_parallels_by_winding.get(tf.winding or "", 1)
-            R_DC_total += (1.0 / wire_props.sigma) * length / A_wire / max(n_par, 1)
-        P_cu_dc_bias = I_DC * I_DC * R_DC_total
-        # For toroids we use stranded conductors in the FEM (σ=0) because
-        # CircuitsAndDynamics is unstable in Cartesian mode with many circuits.
-        # The AC loss must therefore be added analytically.
         if is_toroidal:
-            P_cu_ac = 0.5 * I_peak * I_peak * R_DC_total
+            # Planar r_avg = 0.5*(xmin+xmax) sums to zero across an annulus
+            # because bodies are symmetric about x=0. Use the MAS per-turn
+            # length directly — it's the real spiral length around the core.
+            turns_desc = mas["magnetic"]["coil"].get("turnsDescription", [])
+            for t in turns_desc:
+                w = t.get("winding", "")
+                length = float(t.get("length", 0.0))
+                A_wire = 0.0
+                for tf in faces:
+                    if tf.role == "turn" and tf.winding == w:
+                        A_wire = tf.face.Area()
+                        break
+                if length <= 0 or A_wire <= 0:
+                    continue
+                n_par = n_parallels_by_winding.get(w, 1)
+                R_DC_total += (1.0 / wire_props.sigma) * length / A_wire / max(n_par, 1)
+        else:
+            for tf in faces:
+                if tf.role != "turn":
+                    continue
+                bb = tf.face.BoundingBox()
+                r_avg = 0.5 * (bb.xmin + bb.xmax)
+                length = 2.0 * 3.141592653589793 * r_avg
+                A_wire = tf.face.Area()
+                n_par = n_parallels_by_winding.get(tf.winding or "", 1)
+                R_DC_total += (1.0 / wire_props.sigma) * length / A_wire / max(n_par, 1)
+        P_cu_dc_bias = I_DC * I_DC * R_DC_total
+        # For the legacy XY toroid path the FEM eddy fallback overestimates
+        # wildly because point-like XY-annulus wires pick up huge ΔA from the
+        # core field. Use the analytical I_rms²·R_DC there. For RZ (and planar)
+        # the FEM P_cu is trustworthy.
+        if is_toroidal_xy:
+            import numpy as _np
+            wf_data = op["excitationsPerWinding"][0]["current"].get("waveform", {}).get("data")
+            if wf_data:
+                I_rms_ac = float(_np.sqrt(_np.mean(_np.asarray(wf_data) ** 2)) - I_DC)
+                I_rms_sq = max(I_rms_ac * I_rms_ac, 0.0)
+            else:
+                I_rms_sq = 0.5 * I_peak * I_peak
+            P_cu_ac = I_rms_sq * R_DC_total
         else:
             P_cu_ac = results.P_cu
         P_cu_total = P_cu_ac + P_cu_dc_bias
@@ -398,15 +535,24 @@ def main() -> None:
     print(f"[elmer] case_dir = {results.case_dir}")
     print(f"[elmer] vtu      = {results.vtu_path}")
     print("")
+    # Stack multiplier — scale results by the count of parallel E-core stacks
+    # along z when the 2D slice captured only one of them. Applies to L, M,
+    # P_core and DOES NOT apply to P_cu (winding loss is already computed
+    # from total wire lengths across the whole stack via the MAS turnsDescription).
+    _stk = core_stack_multiplier
+    L_m_out = results.L_m * _stk
+    L_leak_out = results.L_leak * _stk if results.L_leak is not None else None
+    P_core_iGSE_out = results.P_core_iGSE * _stk
+    P_core_eddy_out = results.P_core_eddy * _stk
     print("========== FEM results ==========")
-    print(f"  L_m (flux-linkage)  = {results.L_m*1e9:.3f} nH")
-    if results.L_leak is None:
+    print(f"  L_m (flux-linkage)  = {L_m_out*1e9:.3f} nH")
+    if L_leak_out is None:
         print(f"  L_leak               = (undefined for single-winding)")
     else:
-        print(f"  L_leak               = {results.L_leak*1e9:.3f} nH")
+        print(f"  L_leak               = {L_leak_out*1e9:.3f} nH")
     print(f"  P_cu (winding)       = {P_cu_total*1e6:.3f} µW")
-    print(f"  P_core (iGSE)        = {results.P_core_iGSE*1e6:.3f} µW")
-    print(f"  P_core (eddy)        = {results.P_core_eddy*1e6:.3f} µW")
+    print(f"  P_core (iGSE)        = {P_core_iGSE_out*1e6:.3f} µW")
+    print(f"  P_core (eddy)        = {P_core_eddy_out*1e6:.3f} µW")
     print(f"  B_peak (core max)    = {results.B_peak_core*1e3:.3f} mT")
     if results.C_matrix:
         print(f"  C matrix [pF]:")

@@ -65,6 +65,7 @@ def build_mesh(
     air_target: float = 1e-3,
     gap_refinements: list[tuple[float, float, float]] | None = None,
     axisymmetric: bool = True,
+    toroid_rz_mode: bool = False,
 ) -> MeshDiagnostics:
     """Build the 2D conforming mesh and return diagnostics + paths.
 
@@ -119,8 +120,9 @@ def build_mesh(
         cy = (ymin + ymax) / 2.0
         hx = (xmax - xmin) / 2.0 * air_margin_factor
         hy = (ymax - ymin) / 2.0 * air_margin_factor
-        # Clamp air box to x ≥ 0 for axisymmetric (x = r)
-        x_lo = max(0.0, cx - hx)
+        # Clamp air box to x ≥ 0 only in axisymmetric mode (x = r ≥ 0).
+        # Cartesian 2D (e.g. toroid XY annulus) uses the full extent.
+        x_lo = max(0.0, cx - hx) if axisymmetric else (cx - hx)
         x_hi = cx + hx
         air_tag = gmsh.model.occ.addRectangle(x_lo, cy - hy, 0, x_hi - x_lo, 2 * hy)
         gmsh.model.occ.synchronize()
@@ -171,25 +173,33 @@ def build_mesh(
 
         role_to_surfs: dict[str, list[int]] = {}
         air_surfs: list[int] = []
+        # In RZ toroid mode we pre-label each turn face as _inner (sub=0) or
+        # _outer (sub=1) at emission time. Keep the sub index in the key so
+        # each ring stays distinct and carries the right suffix.
         for dim, tag in gmsh.model.getEntities(2):
             tf = surf_to_tf.get(tag)
             if tf is None:
                 air_surfs.append(tag)
             else:
-                key = (
-                    f"{tf.role}_{tf.index}"
-                    if tf.role != "turn"
-                    else f"turn_{tf.winding or 'w'}_{tf.index}"
-                )
+                if tf.role == "turn":
+                    if toroid_rz_mode:
+                        suffix = "_inner" if tf.sub == 0 else "_outer"
+                        key = f"turn_{tf.winding or 'w'}_{tf.index}{suffix}"
+                    else:
+                        key = f"turn_{tf.winding or 'w'}_{tf.index}"
+                else:
+                    key = f"{tf.role}_{tf.index}"
                 role_to_surfs.setdefault(key, []).append(tag)
         role_to_surfs["air"] = air_surfs
 
         # Detect toroidal core from the original tagged_faces.
-        is_toroidal = any(tf.role == "core" and tf.winding is None for tf in tagged_faces) and \
-                      any(tf.role == "turn" for tf in tagged_faces)
-        # Heuristic: if the core face is an annulus (has inner wires), it's likely toroidal.
+        # In RZ mode we suppress this — RZ is treated as an axisymmetric planar
+        # case end-to-end (massive SIF writer, _inner/_outer polarity from sub).
+        is_toroidal = (not toroid_rz_mode) and \
+            any(tf.role == "core" and tf.winding is None for tf in tagged_faces) and \
+            any(tf.role == "turn" for tf in tagged_faces)
         core_faces = [tf for tf in tagged_faces if tf.role == "core"]
-        if core_faces:
+        if core_faces and not toroid_rz_mode:
             first_core = core_faces[0].face
             is_toroidal = len(list(first_core.innerWires())) > 0
 
@@ -203,6 +213,10 @@ def build_mesh(
         split_role_to_surfs: dict[str, list[int]] = {}
         for name, surfs in role_to_surfs.items():
             if not name.startswith("turn_") or not surfs:
+                split_role_to_surfs[name] = surfs
+                continue
+            # RZ-mode keys already carry _inner / _outer from the sub index.
+            if name.endswith("_inner") or name.endswith("_outer"):
                 split_role_to_surfs[name] = surfs
                 continue
             if is_toroidal:
@@ -234,19 +248,32 @@ def build_mesh(
             role_phys[name] = pg
             group_tag_counter += 1
 
-        # Outer-air boundary physical group (far-field): every 1D entity that
-        # has exactly one adjacent 2D surface AND does not lie on the r=0
-        # symmetry axis. The axis edges get their own physical group so Elmer
-        # can see them (no Dirichlet; A_θ is naturally 0 there).
+        # Outer-air boundary physical group (far-field): edges that lie on the
+        # outermost rectangle of the mesh bounding box. Geometric check — not
+        # based on adjacency counts, because after OCC fragment on imported
+        # BREP shapes, interface edges can appear with adjacency 1 even when
+        # physically interior, causing wire bodies to be Dirichlet-isolated.
         outer_curves: list[int] = []
         axis_curves: list[int] = []
+        # Whole-mesh bounding box (post-fragment).
+        _all_x_lo = _all_y_lo = math.inf
+        _all_x_hi = _all_y_hi = -math.inf
+        for dim, tag in gmsh.model.getEntities(2):
+            x1, y1, _, x2, y2, _ = gmsh.model.getBoundingBox(dim, tag)
+            _all_x_lo = min(_all_x_lo, x1); _all_y_lo = min(_all_y_lo, y1)
+            _all_x_hi = max(_all_x_hi, x2); _all_y_hi = max(_all_y_hi, y2)
+        _box_eps = 1e-4 * max(_all_x_hi - _all_x_lo, _all_y_hi - _all_y_lo, 1e-9)
         for dim, tag in gmsh.model.getEntities(1):
-            adj = gmsh.model.getAdjacencies(1, tag)[0]
-            bb = gmsh.model.occ.getBoundingBox(1, tag)
-            on_axis = abs(bb[0]) < 1e-6 and abs(bb[3]) < 1e-6
+            bb = gmsh.model.occ.getBoundingBox(dim, tag)
+            ex_lo, ey_lo, _, ex_hi, ey_hi, _ = bb
+            on_axis = abs(ex_lo) < 1e-6 and abs(ex_hi) < 1e-6
+            on_x_lo = abs(ex_lo - _all_x_lo) < _box_eps and abs(ex_hi - _all_x_lo) < _box_eps
+            on_x_hi = abs(ex_lo - _all_x_hi) < _box_eps and abs(ex_hi - _all_x_hi) < _box_eps
+            on_y_lo = abs(ey_lo - _all_y_lo) < _box_eps and abs(ey_hi - _all_y_lo) < _box_eps
+            on_y_hi = abs(ey_lo - _all_y_hi) < _box_eps and abs(ey_hi - _all_y_hi) < _box_eps
             if on_axis:
                 axis_curves.append(tag)
-            elif len(adj) == 1:
+            elif on_x_lo or on_x_hi or on_y_lo or on_y_hi:
                 outer_curves.append(tag)
         if outer_curves:
             bc_pg = gmsh.model.addPhysicalGroup(1, outer_curves, group_tag_counter)

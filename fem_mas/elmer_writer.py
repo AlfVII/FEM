@@ -36,6 +36,10 @@ def convert_gmsh_to_elmer(gmsh_msh: Path, work_dir: Path) -> Path:
     """Call ElmerGrid: gmsh .msh (format 14) -> Elmer mesh directory."""
     work_dir.mkdir(parents=True, exist_ok=True)
     # ElmerGrid 14 2 <file>.msh -out <dir>
+    # Resolve paths before running with cwd=work_dir: a relative out_dir combined
+    # with cwd=work_dir produces a nested path ElmerGrid cannot create.
+    gmsh_msh = Path(gmsh_msh).resolve()
+    work_dir = Path(work_dir).resolve()
     out_dir = work_dir / "mesh"
     if out_dir.exists():
         import shutil
@@ -44,6 +48,11 @@ def convert_gmsh_to_elmer(gmsh_msh: Path, work_dir: Path) -> Path:
     res = subprocess.run(cmd, capture_output=True, text=True, cwd=work_dir)
     if res.returncode != 0:
         raise RuntimeError(f"ElmerGrid failed:\n{res.stdout}\n{res.stderr}")
+    if not (out_dir / "mesh.names").exists():
+        raise RuntimeError(
+            f"ElmerGrid returned 0 but mesh.names missing in {out_dir}.\n"
+            f"cmd: {' '.join(cmd)}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        )
     return out_dir
 
 
@@ -549,9 +558,9 @@ Solver 1
   Nonlinear System Convergence Tolerance = 1.0e-6
 End
 
-! Solver 2: bSolver — computes B, J, Joule heating from A.
-! MagnetoDynamicsCalcFields has a bug in Cartesian 2D where B is zero;
-! the older bSolver works correctly and writes cell-data B arrays.
+! Solver 2: bSolver — computes B, J, Joule from A.
+! Deprecated in favor of MagnetoDynamicsCalcFields but CalcFields returns
+! zero B in Cartesian 2D even with correct A; bSolver still works.
 Solver 2
   Equation = CompB
   Variable = -nooutput temp
