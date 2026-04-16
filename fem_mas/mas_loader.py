@@ -50,14 +50,46 @@ def is_planar(mas: dict[str, Any]) -> bool:
     return False
 
 
+def has_rectangular_central_column(mas: dict[str, Any]) -> bool:
+    """Return True if the core's central column is rectangular (E/EQ/EL/EFD/U/C families).
+
+    Axisymmetric 2D FEA treats the sectioned half-plane as a solid of revolution,
+    which is only correct for round-post families (ER/ETD/EC/PQ/RM/P). For
+    rectangular-post cores the revolved cylinder has the wrong cross-section area
+    (π·(F/2)² vs F·C), so the pipeline should route these through Cartesian 2D.
+    """
+    columns = (mas.get("magnetic", {}).get("core", {})
+               .get("processedDescription", {}).get("columns", [])) or []
+    for col in columns:
+        if col.get("type") == "central":
+            return col.get("shape", "").lower() == "rectangular"
+    return False
+
+
+def central_column_depth(mas: dict[str, Any]) -> float | None:
+    """Return the central column's depth (extent along the axis perpendicular to the
+    Cartesian 2D cut plane). Used as the 2D extrusion depth for rectangular-post cores."""
+    columns = (mas.get("magnetic", {}).get("core", {})
+               .get("processedDescription", {}).get("columns", [])) or []
+    for col in columns:
+        if col.get("type") == "central":
+            d = col.get("depth")
+            return float(d) if d is not None else None
+    return None
+
+
 def load_mas(path: str | os.PathLike) -> dict[str, Any]:
     """Load a MAS JSON from disk and run PyMKF.mas_autocomplete.
 
     Returns a fully populated MAS dict with geometricalDescription, turnsDescription,
     processed bobbin, etc., ready to hand to MVB.
     """
-    with open(path) as f:
-        raw = json.load(f)
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except UnicodeDecodeError:
+        with open(path, encoding="latin-1") as f:
+            raw = json.load(f)
     # PyMKF requires "outputs" to be present even if empty
     if "outputs" not in raw:
         raw["outputs"] = []

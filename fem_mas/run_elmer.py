@@ -63,8 +63,10 @@ def build_and_run(
     topology: str | None = None,
     primary_winding: str | None = None,
     is_toroidal: bool = False,
+    coordinate_system: str | None = None,
 ) -> ElmerResults:
     work_dir.mkdir(parents=True, exist_ok=True)
+    _coord_sys = coordinate_system if coordinate_system is not None else ("Cartesian" if is_toroidal else "Axi Symmetric")
     # 1) Convert gmsh mesh to Elmer
     mesh_dir = convert_gmsh_to_elmer(mesh_diag.msh_path, work_dir)
 
@@ -90,6 +92,8 @@ def build_and_run(
         turn_tag_signs: dict[str, dict[int, int]] = {}
         I0 = I_drive if I_drive is not None else I_peak
         for role, area in turn_area_by_role.items():
+            # Override is an already-signed polarity (selector × base polarity),
+            # not a bare selector. Callers in run_elmer.py construct it that way.
             if role_polarity_override is not None:
                 polarity = role_polarity_override.get(role, 0.0)
             else:
@@ -101,8 +105,16 @@ def build_and_run(
                 if role.split("_")[1] != pri_winding:
                     polarity = 0.0
             n_par = turn_n_parallels.get(role, 1)
-            # _plus bodies carry +I/n_par, _minus carry -I/n_par
-            sign = +1.0 if role.endswith("_plus") else -1.0
+            # Planar axisymmetric: _plus/_minus split about r=0 → +1/-1.
+            # Toroidal XY annulus: _inner/_outer carry signed polarity already
+            # set in solve_full.py, so the per-body sign here is +1 for both
+            # halves — the direction comes from the polarity field.
+            if role.endswith("_plus"):
+                sign = +1.0
+            elif role.endswith("_minus"):
+                sign = -1.0
+            else:
+                sign = +1.0
             I_body = I0 / max(n_par, 1) * polarity * sign
             turn_I[role] = I_body
             turn_tag_signs[role] = {
@@ -115,13 +127,20 @@ def build_and_run(
             wire_props=wire_props,
             turn_J_peak=turn_I,
             turn_tag_signs=turn_tag_signs,
-            coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+            coordinate_system=_coord_sys,
         )
 
     # 4a) Main solve: OP-assignment excitation.
     case = _make_case(role_polarity_override=None)
     sif_path = work_dir / "case.sif"
-    if is_toroidal:
+    # Any Cartesian 2D run routes through the stranded (σ=0) writer because the
+    # massive CircuitsAndDynamics path produces a rank-deficient circuit matrix
+    # with many (plus/minus, inner/outer) bodies — ZMUMPS fails with INFO(1)=-10.
+    # postprocess.py then reconstructs per-body eddy losses analytically from
+    # 0.5·σ·ω²·|A − <A>|² using the correct copper σ. Applies to toroids (XY
+    # annulus) and to rectangular-post E-cores (solve_full routes both here).
+    _use_stranded = _coord_sys.lower().startswith("cartesian")
+    if _use_stranded:
         sif_body_ids = write_sif_stranded_harmonic(case, sif_path, turn_area_by_role)
     else:
         sif_body_ids = write_sif(case, sif_path)
@@ -151,7 +170,7 @@ def build_and_run(
         temperature=temperature,
         turn_polarity=main_turn_polarity,
         turn_n_parallels=turn_n_parallels,
-        coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+        coordinate_system=_coord_sys,
         component_depth=component_depth,
     )
     # 4b) Multi-winding path: linear-superposition transformer solve.
@@ -175,18 +194,26 @@ def build_and_run(
             _sh.copytree(mesh_dir, sub_mesh)
             case_x = _make_case(role_polarity_override=override, I_drive=I_drive)
             sif_x = sub / "case.sif"
-            if is_toroidal:
+            if _use_stranded:
                 ids_x = write_sif_stranded_harmonic(case_x, sif_x, turn_area_by_role)
             else:
                 ids_x = write_sif(case_x, sif_x)
             run_elmer(sub)
             return sub_mesh / "case_t0001.vtu", ids_x
 
-        # Build overrides and run N single-winding solves
+        # Build overrides and run N single-winding solves.
+        # Override encodes SIGNED polarity: winding selector (1 or 0) times
+        # the pre-computed base polarity per body (handles +inner/-outer split
+        # for toroids and +plus/-minus for planar). compute_results' flux
+        # integral expects a signed polarity, not a selector.
         overrides: list[dict[str, float]] = []
         vtus: list[Path] = []
         for i, wname in enumerate(turn_windings):
-            ov = {r: (+1.0 if r.split("_")[1] == wname else 0.0) for r in turn_area_by_role}
+            ov = {
+                r: ((1.0 if r.split("_")[1] == wname else 0.0) *
+                    turn_polarity_by_role.get(r, 1.0))
+                for r in turn_area_by_role
+            }
             overrides.append(ov)
             vtu, _ = _run_case(ov, f"w{i}_only")
             vtus.append(vtu)
@@ -201,7 +228,7 @@ def build_and_run(
                     frequency=frequency, I_peak=I_peak,
                     body_name_to_tag=phys_to_body, temperature=temperature,
                     turn_polarity=overrides[j], turn_n_parallels=turn_n_parallels,
-                    coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+                    coordinate_system=_coord_sys,
                     component_depth=component_depth,
                 )
                 L_mat[i][j] = res_ij.L_m
@@ -261,7 +288,7 @@ def build_and_run(
             _sh.rmtree(final_mesh)
         _sh.copytree(mesh_dir, final_mesh)
         sif_final = final_dir / "case.sif"
-        if is_toroidal:
+        if _use_stranded:
             ids_final = write_sif_stranded_harmonic(final_case, sif_final, turn_area_by_role)
         else:
             ids_final = write_sif(final_case, sif_final)
@@ -280,10 +307,27 @@ def build_and_run(
             frequency=frequency, I_peak=I_peak,
             body_name_to_tag=phys_to_body, temperature=temperature,
             turn_polarity=pri_pol, turn_n_parallels=turn_n_parallels,
-            coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+            coordinate_system=_coord_sys,
             component_depth=component_depth,
         )
-        core_result = results_final
+        # For P_cu use the load-coupled solve (both currents flowing). For
+        # core losses use the primary-only solve instead — in the 2D XY-annulus
+        # toroid mode the load-coupled B field develops 1/r singularities
+        # at point-like wires that pollute max|B| and the iGSE volume integral.
+        # Primary-only gives the physically correct core drive field.
+        if is_toroidal:
+            results_pri_only = compute_results(
+                vtu_path=vtus[0],
+                core_props=core_props, wire_props=wire_props,
+                frequency=frequency, I_peak=I_peak,
+                body_name_to_tag=phys_to_body, temperature=temperature,
+                turn_polarity=overrides[0], turn_n_parallels=turn_n_parallels,
+                coordinate_system=_coord_sys,
+                component_depth=component_depth,
+            )
+            core_result = results_pri_only
+        else:
+            core_result = results_final
         cu_result = results_final
 
         # 4d) Magnetizing-current solve for voltage-fed transformers.
@@ -304,7 +348,7 @@ def build_and_run(
                     frequency=frequency, I_peak=I_mag,
                     body_name_to_tag=phys_to_body, temperature=temperature,
                     turn_polarity=pri_pol, turn_n_parallels=turn_n_parallels,
-                    coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+                    coordinate_system=_coord_sys,
                     component_depth=component_depth,
                 )
                 core_result = results_mag
@@ -322,6 +366,15 @@ def build_and_run(
     # an additional "pair" solve (primary + secondary both at +1 V) via
     # C_ij = (W_sum - W_i - W_j)/V² — equivalent to the usual Maxwell
     # capacitance formula. For a 2-winding case this takes 3 solves.
+    # Skippable via FEM_SKIP_STATELEC=1 for batch sweeps where capacitance
+    # isn't needed — saves ~5–30 s per case.
+    import os as _os
+    if _os.environ.get("FEM_SKIP_STATELEC", "").lower() in ("1", "true", "yes"):
+        print("[statelec] skipped (FEM_SKIP_STATELEC set)")
+        return _build_elmer_results(
+            L_m=L_m, L_leak=L_leak, cu_result=cu_result, core_result=core_result,
+            C_matrix=None, C_stray=None, work_dir=work_dir, vtu_path=vtu_path,
+        )
     import shutil as _sh
     from .postprocess import compute_c_stray
     statelec_root = work_dir / "statelec"
@@ -349,7 +402,7 @@ def build_and_run(
                 boundary_to_id=phys_to_boundary,
                 core_rel_eps=10.0,
                 active_winding=active_set[0] if active_set else None,
-                coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+                coordinate_system=_coord_sys,
             )
         else:
             # Multiple winnings at +1 V simultaneously — write once then
@@ -360,7 +413,7 @@ def build_and_run(
                 boundary_to_id=phys_to_boundary,
                 core_rel_eps=10.0,
                 active_winding=active_set[0],
-                coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+                coordinate_system=_coord_sys,
             )
             text = se_sif.read_text()
             for w in active_set[1:]:
@@ -379,7 +432,7 @@ def build_and_run(
         run_elmer(subdir, sif_name="statelec.sif")
         return compute_c_stray(
             subdir / "mesh" / "statelec_t0001.vtu",
-            coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+            coordinate_system=_coord_sys,
             component_depth=component_depth,
         )
 
@@ -449,6 +502,7 @@ def build_and_run_transient(
     n_periods: int = 2,
     n_steps_per_period: int = 100,
     is_toroidal: bool = False,
+    coordinate_system: str | None = None,
 ) -> ElmerResults:
     """Transient MagnetoDynamics2D solve with time-varying current drive.
 
@@ -460,6 +514,9 @@ def build_and_run_transient(
             for a sinusoidal drive.
     """
     work_dir.mkdir(parents=True, exist_ok=True)
+    _coord_sys = coordinate_system if coordinate_system is not None else (
+        "Cartesian" if is_toroidal else "Axi Symmetric"
+    )
     mesh_dir = convert_gmsh_to_elmer(mesh_diag.msh_path, work_dir)
     phys_to_body, phys_to_boundary = parse_elmer_mesh_bodies(mesh_dir)
     physical_to_body: dict[str, list[int]] = {
@@ -502,7 +559,7 @@ def build_and_run_transient(
         n_periods=n_periods,
         n_steps_per_period=n_steps_per_period,
         _n_periods_total=n_periods,
-        coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+        coordinate_system=_coord_sys,
     )
     print(f"[transient] SIF written: {sif_path}")
     print(f"[transient] running {n_periods} periods × {n_steps_per_period} steps "
@@ -550,7 +607,7 @@ def build_and_run_transient(
         temperature=temperature,
         turn_polarity=turn_polarity,
         I_of_t=I_of_t,
-        coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+        coordinate_system=_coord_sys,
         component_depth=component_depth,
     )
 
@@ -587,7 +644,7 @@ def build_and_run_transient(
             n_periods=2,
             n_steps_per_period=n_steps_per_period,
             _n_periods_total=2,
-            coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+            coordinate_system=_coord_sys,
         )
         print(f"[transient] L_m primary-only solve ...")
         run_elmer(lm_dir)
@@ -611,7 +668,7 @@ def build_and_run_transient(
             I_of_t=lm_I_of_t,
             lm_polarity=lm_pol,
             turn_n_parallels=turn_n_parallels_by_role,
-            coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+            coordinate_system=_coord_sys,
             component_depth=component_depth,
         )
         L_m_value = results_lm.L_m
@@ -631,7 +688,7 @@ def build_and_run_transient(
             I_of_t=I_of_t,
             lm_polarity=lm_pol,
             turn_n_parallels=turn_n_parallels_by_role,
-            coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+            coordinate_system=_coord_sys,
             component_depth=component_depth,
         ).L_m
 
@@ -651,7 +708,7 @@ def build_and_run_transient(
         if not (subdir / "mesh").exists():
             _sh.copytree(mesh_dir, subdir / "mesh")
         se_sif = subdir / "statelec.sif"
-        cs = "Cartesian" if is_toroidal else "Axi Symmetric"
+        cs = _coord_sys
         if len(active_set) <= 1:
             write_statelec_sif(se_sif, physical_to_body, phys_to_boundary, 10.0,
                                active_winding=active_set[0] if active_set else None,
@@ -674,7 +731,7 @@ def build_and_run_transient(
         run_elmer(subdir, sif_name="statelec.sif")
         return compute_c_stray(
             subdir / "mesh" / "statelec_t0001.vtu",
-            coordinate_system="Cartesian" if is_toroidal else "Axi Symmetric",
+            coordinate_system=_coord_sys,
             component_depth=component_depth,
         )
 

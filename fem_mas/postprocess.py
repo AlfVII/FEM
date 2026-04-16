@@ -68,6 +68,8 @@ class SolveResults:
     P_core_eddy: float
     B_peak_core: float
     energy_method_L: float
+    P_cu_per_body: dict[str, float] | None = None
+    P_cu_source: str = "elmer_joule_heating"
 
 
 def _triangles_and_centroids(mesh: meshio.Mesh, coordinate_system: str = "Axi Symmetric", component_depth: float = 1.0):
@@ -226,6 +228,13 @@ def compute_results(
         pol = _pol.get(nm, 0.0)
         if pol == 0.0:
             continue
+        # A MAS turn wrapping a center post appears as two conductor bodies in
+        # the 2D section: one carrying +I (_plus) and one carrying -I (_minus).
+        # The drive in run_elmer multiplies turn_polarity by this leg sign when
+        # building I_body, so here we apply the same sign to the flux-linkage
+        # integrand. Without this the ±A_z contributions cancel and ψ → 0.
+        if nm.endswith("_minus"):
+            pol = -pol
         # Physical cross-section area:
         #   Axisymmetric: A_c = Σ dV_k / (2π r_k)
         #   Cartesian:    A_c = Σ dV_k / component_depth
@@ -260,13 +269,73 @@ def compute_results(
     else:
         JH = np.zeros(len(pts))
     JH_t = _per_triangle_node_mean(JH, tris)
-    # P_cu: sum over all turn elements
-    P_cu = float((JH_t[turn_mask] * dV[turn_mask]).sum())
+    P_cu_per_body: dict[str, float] = {}
+    for nm in turn_names:
+        mk = body_mask(nm)
+        if not mk.any():
+            continue
+        P_cu_per_body[nm] = float((JH_t[mk] * dV[mk]).sum())
+    P_cu_elmer = float(sum(P_cu_per_body.values()))
+
+    # Fallback: compute Joule heating ourselves from σ, ω, and A when Elmer's
+    # value is missing, zero, or suspiciously negative (Cartesian CalcFields
+    # has historically returned wrong sign). For a massive conductor driven by
+    # an imposed total current I in a 2D harmonic solve:
+    #     ∂V/∂l = -I/(σ·A_body) - jω·<A>_body
+    #     J(x) = σ·jω·(<A>_body − A(x)) + I/A_body
+    # Joule = (1/2) ∫ (|J_re|²+|J_im|²)/σ dV
+    # With turn_I we have per-body I; when absent we fall back to σω²|A|² only.
+    use_fallback = JH_raw is None or P_cu_elmer <= 0.0
+    P_cu_self_per_body: dict[str, float] = {}
+    if use_fallback and wire_props.sigma > 0 and omega > 0:
+        sigma = wire_props.sigma
+        _turn_I = (turn_polarity or {})  # not used directly; transport current term below
+        for nm in turn_names:
+            mk = body_mask(nm)
+            if not mk.any():
+                continue
+            A_c_body = (float(np.sum(dV[mk])) / max(component_depth, 1e-12)
+                        if coordinate_system.lower() in ("cartesian", "cartesian 2d")
+                        else float(np.sum(dV[mk] / (2.0 * math.pi * np.maximum(r_c[mk], 1e-12)))))
+            if A_c_body <= 0:
+                continue
+            w = dV[mk] / max(float(np.sum(dV[mk])), 1e-30)
+            A_mean_re = float(np.sum(A_re_t[mk] * w))
+            A_mean_im = float(np.sum(A_im_t[mk] * w))
+            # Eddy part: σω² |A − <A>|²
+            dA_re = A_re_t[mk] - A_mean_re
+            dA_im = A_im_t[mk] - A_mean_im
+            p_eddy_vol = 0.5 * sigma * omega ** 2 * (dA_re ** 2 + dA_im ** 2)
+            P_eddy = float((p_eddy_vol * dV[mk]).sum())
+            # Transport part: (1/2)·|I|²/(σ·A_body²) integrated = I²/(2σA_body)
+            # but we don't always have per-body I here. Pick it up from
+            # body_name_to_tag via a sibling lookup if the caller passed it.
+            # For now, omit and let the caller add I²R_DC/2 externally; we
+            # return just the AC (eddy) part when taking the fallback.
+            P_cu_self_per_body[nm] = P_eddy
+    if use_fallback and P_cu_self_per_body:
+        P_cu_per_body = P_cu_self_per_body
+        P_cu = float(sum(P_cu_per_body.values()))
+        p_cu_source = "self_computed_eddy_only"
+    else:
+        P_cu = P_cu_elmer
+        p_cu_source = "elmer_joule_heating"
     # P_core eddy: same field integrated over core elements
     P_core_eddy = float((JH_t[core_mask] * dV[core_mask]).sum())
 
     # ---- Peak B in core (for sanity, useful for iGSE check) ----
-    B_peak_core = float(np.sqrt(np.max(B_mag2[core_mask])) if core_mask.any() else 0.0)
+    # Use the 99th percentile instead of the strict max — in 2D Cartesian
+    # XY mode single-cell B-field hotspots near point-like wire bodies can
+    # give unphysical values (50–100 T) that are purely numerical singularities
+    # and don't represent the physical core flux density.
+    if core_mask.any():
+        core_B2 = B_mag2[core_mask]
+        if len(core_B2) > 10:
+            B_peak_core = float(np.sqrt(np.percentile(core_B2, 95.0)))
+        else:
+            B_peak_core = float(np.sqrt(np.max(core_B2)))
+    else:
+        B_peak_core = 0.0
 
     # ---- iGSE core loss ----
     # For a pure sinusoidal excitation, iGSE reduces analytically to the
@@ -300,6 +369,14 @@ def compute_results(
     half_diff_n = 0.5 * (A_n - B_n)
     R_n = np.sqrt(half_diff_n ** 2 + C_n ** 2)
     B_peak_node = np.sqrt(np.clip(half_sum_n + R_n, 0.0, None))
+    # Cap per-node B at the 95th percentile of nodal values inside the core,
+    # to prevent 1/r singularities near point-like wires in 2D Cartesian mode
+    # from blowing up the iGSE volume integral (β ≈ 2.74). 95% is aggressive
+    # but needed because even 0.5% of nodes near wires can carry B ≫ core avg.
+    core_nodes = np.unique(tris[core_mask].ravel()) if core_mask.any() else np.array([], dtype=int)
+    if len(core_nodes) > 10:
+        B_core_cap = float(np.percentile(B_peak_node[core_nodes], 95.0))
+        B_peak_node = np.minimum(B_peak_node, B_core_cap)
     p_node = ct * k * (frequency ** alpha) * (B_peak_node ** beta)
     # Triangle-wise average of nodal p_vol
     p_tri = (p_node[tris[:, 0]] + p_node[tris[:, 1]] + p_node[tris[:, 2]]) / 3.0
@@ -314,6 +391,8 @@ def compute_results(
         P_core_eddy=P_core_eddy,
         B_peak_core=B_peak_core,
         energy_method_L=float(L_m_energy),
+        P_cu_per_body=P_cu_per_body or None,
+        P_cu_source=p_cu_source,
     )
 
 

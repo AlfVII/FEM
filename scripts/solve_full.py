@@ -10,7 +10,10 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, "/home/alf/OpenMagnetics/MVB/src")
 
 from PyOpenMagnetics import PyOpenMagnetics as PyOM
-from fem_mas.mas_loader import load_mas, load_core_material, load_wire_material, is_planar
+from fem_mas.mas_loader import (
+    load_mas, load_core_material, load_wire_material, is_planar,
+    has_rectangular_central_column, central_column_depth,
+)
 from fem_mas.geometry import build_tagged_solids
 from fem_mas.section2d import section_solids_xy, section_solids_rz
 from fem_mas.meshing import build_mesh
@@ -188,16 +191,36 @@ def main() -> None:
     is_toroidal_xy = is_toroidal and not use_rz_toroid
     if is_toroidal:
         print(f"[toroid] mode = {'RZ axisymmetric' if use_rz_toroid else 'XY annulus (legacy)'}")
+    # Rectangular-post cores (E/EQ/EL/EFD/U/C) must use Cartesian 2D — the
+    # axisymmetric revolution misrepresents the center-post cross-section area.
+    # Round-post families (ER/ETD/EC/PQ/RM/P) continue to use axisymmetric.
+    # Planar (PCB-spiral) windings are handled by benchmark_planar_fem.py which
+    # uses avg_turn_length as the extrusion depth — don't route them here,
+    # because the _plus/_minus split assumes round-wire turns wrapping the post.
+    use_cartesian_rect = (
+        (not is_toroidal)
+        and has_rectangular_central_column(mas)
+        and not is_planar(mas)
+    )
+    cart_depth = central_column_depth(mas) if use_cartesian_rect else None
+    if use_cartesian_rect:
+        print(f"[core] rectangular central column detected → Cartesian 2D "
+              f"(depth = {cart_depth*1000:.2f} mm)" if cart_depth else
+              "[core] rectangular central column detected → Cartesian 2D")
     # Shrink turn faces only for XY toroids (where tight multilayer windings
     # have near-touching wires that OCC fragment merges). RZ builds ring
     # primitives directly from MAS coords — no fragment risk.
     if use_rz_toroid:
         faces = section_solids_rz(tagged, mas)
     else:
+        # Axisymmetric clip only when we'll actually solve axisymmetrically:
+        # round-post non-toroidal cores. Cartesian paths (toroid XY, rect-post
+        # E-core, planar) keep the full XY section.
+        _use_axi = (not is_toroidal_xy) and (not use_cartesian_rect)
         faces = section_solids_xy(
             tagged,
-            axisymmetric=not is_toroidal_xy,
-            turn_shrink=0.98 if is_toroidal_xy else 1.0,
+            axisymmetric=_use_axi,
+            turn_shrink=0.98 if (is_toroidal_xy or use_cartesian_rect) else 1.0,
         )
 
     # Extract air-gap coordinates for local mesh refinement (fringing fields)
@@ -219,7 +242,7 @@ def main() -> None:
         output_dir=ROOT / "scratch",
         base_name=args.base_name,
         gap_refinements=gap_refinements,
-        axisymmetric=not is_toroidal_xy,
+        axisymmetric=(not is_toroidal_xy) and (not use_cartesian_rect),
         toroid_rz_mode=use_rz_toroid,
     )
     print(f"[mesh] {mesh_diag.msh_path}  cond_elems={mesh_diag.conductor_elem_counts}")
@@ -343,8 +366,14 @@ def main() -> None:
             base = f"turn_{tf.winding or 'w'}_{tf.index}"
             bb = tf.face.BoundingBox()
             cx = 0.5 * (bb.xmin + bb.xmax)
-            key = base + ("_plus" if cx >= 0 else "_minus")
+            is_plus = cx >= 0
+            key = base + ("_plus" if is_plus else "_minus")
             pol = winding_polarity.get(tf.winding or "", 1.0)
+            # For Cartesian 2D rect-post E-cores, each turn wraps the center
+            # post and appears as two sub-faces: +I on one side, -I on the other.
+            # Encode the sign in turn_polarity so the flux-linkage integrator
+            # treats the two halves as one loop. In axisymmetric mode, clipping
+            # to x≥0 guarantees is_plus is always True, so this is a no-op.
             turn_area_by_role[key] = turn_area_by_role.get(key, 0.0) + tf.face.Area()
             turn_polarity_by_role[key] = pol
             turn_n_parallels_by_role[key] = n_parallels_by_winding.get(tf.winding or "", 1)
@@ -384,6 +413,11 @@ def main() -> None:
         if g.get("type") == "half set"
     })
     core_stack_multiplier = float(max(len(_half_set_zs), 1))
+    # Cartesian 2D with component_depth = total z-span already integrates over
+    # all stacked cores (each stack is just more depth in x-y plane). Multiplying
+    # again by stack count would double-count.
+    if use_cartesian_rect:
+        core_stack_multiplier = 1.0
     if core_stack_multiplier > 1:
         print(f"[stack] {len(_half_set_zs)} stacked E-core pairs at z="
               f"{[round(z*1e3,1) for z in _half_set_zs]} mm "
@@ -442,6 +476,7 @@ def main() -> None:
             n_periods=args.periods,
             n_steps_per_period=args.steps,
             is_toroidal=is_toroidal_xy,
+            coordinate_system=("Cartesian" if use_cartesian_rect else None),
         )
         # Simple R_DC contribution (same as harmonic path)
         # For N parallel strands R_total = R_single / N; each TaggedSolid is
@@ -480,11 +515,12 @@ def main() -> None:
             topology=topology,
             primary_winding=winding_names[0],
             is_toroidal=is_toroidal_xy,
+            coordinate_system=("Cartesian" if use_cartesian_rect else None),
         )
         # Compose total P_cu: FEA result (AC-only) + I_DC² × R_DC
         # For N parallel strands R_total = R_single / N.
         R_DC_total = 0.0
-        if is_toroidal:
+        if is_toroidal or use_cartesian_rect:
             # Planar r_avg = 0.5*(xmin+xmax) sums to zero across an annulus
             # because bodies are symmetric about x=0. Use the MAS per-turn
             # length directly — it's the real spiral length around the core.
