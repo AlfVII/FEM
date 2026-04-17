@@ -97,14 +97,27 @@ def _autocomplete_mas(raw: dict) -> dict:
     except Exception:
         pass
 
-    # Minimal bobbin from central column (enough for PyOM L_m / losses paths)
+    # Minimal bobbin from central column (enough for PyOM L_m / losses paths).
+    # Include functionalDescription.family/shape/dimensions so MKF's C++
+    # factory (Bobbin.cpp:191 BobbinDataProcessor::factory) can dispatch
+    # to the right BobbinXXDataProcessor. Without this, PyOM trips on
+    # "Unknown bobbin family" even though our processedDescription is valid.
     pd = mag.get("core", {}).get("processedDescription") or {}
     cols = pd.get("columns") or []
     center = next((c for c in cols if c.get("type") == "central"), cols[0] if cols else None)
     ww_list = pd.get("windingWindows") or []
     coil = mag.setdefault("coil", {})
     if center and ww_list and not isinstance(coil.get("bobbin"), dict):
+        shape_obj = mag["core"]["functionalDescription"].get("shape") or {}
+        if not isinstance(shape_obj, dict):
+            shape_obj = {}
         coil["bobbin"] = {
+            "functionalDescription": {
+                "family": shape_obj.get("family", "e"),
+                "shape": shape_obj.get("name", ""),
+                "dimensions": shape_obj.get("dimensions", {}),
+                "type": "standard",
+            },
             "processedDescription": {
                 "columnShape": center.get("shape"),
                 "columnWidth": center.get("width"),
@@ -121,6 +134,28 @@ def _autocomplete_mas(raw: dict) -> dict:
         if isinstance(w.get("wire"), str):
             try: w["wire"] = PyOM.find_wire_by_name(w["wire"])
             except Exception: pass
+
+    # Wind the coil so PyOM's L_leak, P_cu, C_stray paths have
+    # layersDescription / turnsDescription available. Skip when the coil
+    # is already wound (mas files from MKF/testData have it pre-populated).
+    # Guard: only accept the wound result if turnsDescription is populated,
+    # else PyOM's mas_autocomplete will trip on a half-constructed coil.
+    if not coil.get("turnsDescription"):
+        try:
+            n_win = max(len(coil.get("functionalDescription") or []), 1)
+            wound = PyOM.wind(
+                coil, 1,
+                [1.0 / n_win] * n_win,
+                list(range(n_win)),
+                [[0.0, 0.0]] * n_win,
+            )
+            if (isinstance(wound, dict)
+                    and wound.get("turnsDescription")
+                    and wound.get("functionalDescription")):
+                mag["coil"] = wound
+                coil = wound
+        except Exception:
+            pass
 
     # process_inputs fills rms / waveform / harmonics on every op (and
     # sometimes peak, though not for triangular shapes — we patch that below)
