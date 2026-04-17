@@ -209,15 +209,15 @@ def _build_and_run_body(
     # 4a) Main solve: OP-assignment excitation.
     case = _make_case(role_polarity_override=None)
     sif_path = work_dir / "case.sif"
-    # Use massive-conductor (CircuitsAndDynamics) everywhere by default — it
-    # resolves skin+proximity effects inside each conductor natively, giving
-    # physically correct AC losses. The legacy stranded path (σ=0 + analytic
-    # 0.5·σω²|A−<A>|² in postprocess) only works for δ >> conductor thickness
-    # and blows up as f² at higher frequencies. Keep a fallback flag in case
-    # a specific geometry produces a rank-deficient ZMUMPS system.
+    # Cartesian 2D runs (rectangular-post E/EFD/U/C families) must use the
+    # stranded (σ=0) writer. CircuitsAndDynamics produces a rank-deficient
+    # circuit matrix in Cartesian mode — ZMUMPS fails with INFO(1)=-10 even
+    # for 1-turn cases. Axisymmetric (round-post ETD/PQ/RM/…) uses the
+    # massive-conductor path, which correctly resolves skin+proximity losses.
+    # FEM_FORCE_STRANDED=1 overrides to stranded for any geometry (escape hatch).
     import os as _os
     _force_stranded = _os.environ.get("FEM_FORCE_STRANDED") == "1"
-    _use_stranded = _force_stranded
+    _use_stranded = _force_stranded or _coord_sys.lower().startswith("cartesian")
     if _use_stranded:
         sif_body_ids = write_sif_stranded_harmonic(case, sif_path, turn_area_by_role)
     else:
