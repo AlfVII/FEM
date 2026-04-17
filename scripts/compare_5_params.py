@@ -148,6 +148,28 @@ def _fem_5(raw: dict, temp: float, freq: float, base_name: str) -> dict:
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tf:
         json.dump(raw, tf); tmp = Path(tf.name)
 
+    # MAS/examples ship only minimal "processed" fields (peakToPeak,
+    # offset). FEM needs peak filled in. Use PyOM's process_operating_point
+    # to fill in every derived field before load_mas re-reads the file.
+    try:
+        inputs = raw["inputs"]
+        for i, op in enumerate(inputs["operatingPoints"]):
+            # Need a magnetizing inductance estimate to drive process_operating_point
+            try:
+                Lm_est = float(PyOM.calculate_inductance_from_number_turns_and_gapping(
+                    raw["magnetic"]["core"], raw["magnetic"]["coil"], op, {}
+                ))
+            except Exception:
+                Lm_est = 1e-3  # 1 mH fallback
+            try:
+                inputs["operatingPoints"][i] = PyOM.process_operating_point(op, Lm_est)
+            except Exception:
+                pass
+        with open(tmp, "w") as f:
+            json.dump(raw, f)
+    except Exception:
+        pass
+
     loaded = load_mas(tmp)
     mat = loaded["magnetic"]["core"]["functionalDescription"]["material"]
     core_mat = mat if isinstance(mat, dict) else load_core_material(mat)
