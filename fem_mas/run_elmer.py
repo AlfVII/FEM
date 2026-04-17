@@ -1,12 +1,53 @@
 """Glue: mesh -> ElmerGrid -> SIF writer -> ElmerSolver -> scalar parse."""
 from __future__ import annotations
 import math
+import os
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 import math
 from types import SimpleNamespace
+
+
+# Intermediate Elmer solver outputs (mesh files, VTU dumps, binary result files)
+# eat GBs per run when sweeping many frequencies. By default they're deleted
+# once build_and_run{,_transient} has finished post-processing (success or
+# failure). Set FEM_KEEP_SCRATCH=1 in the environment to preserve them for
+# debugging.
+_KEEP_SCRATCH = os.environ.get("FEM_KEEP_SCRATCH") == "1"
+
+# Files worth keeping in a case dir for post-mortem inspection — everything
+# else (mesh subdir, VTU dumps, sub-solve dirs, binary result files) gets
+# deleted by _cleanup_case.
+_KEEP_PATTERNS: tuple[str, ...] = (
+    "case.sif",
+    "case.definitions",
+    "ELMERSOLVER_STARTINFO",
+    "scalars.dat",
+    "last_run.log",
+)
+
+
+def _cleanup_case(case_dir: Path) -> None:
+    """Delete intermediate Elmer outputs in case_dir, preserving only small
+    text files (SIF, scalars, logs). Safe to call after the post-processor
+    has already consumed the VTU/scalar data.
+
+    Opt out with FEM_KEEP_SCRATCH=1.
+    """
+    if _KEEP_SCRATCH or not case_dir or not case_dir.exists():
+        return
+    try:
+        for child in case_dir.iterdir():
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            elif child.name not in _KEEP_PATTERNS:
+                try: child.unlink()
+                except Exception: pass
+    except Exception:
+        pass
 
 from .elmer_writer import (
     ElmerCaseInputs,
@@ -66,6 +107,41 @@ def build_and_run(
     coordinate_system: str | None = None,
 ) -> ElmerResults:
     work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _build_and_run_body(
+            mesh_diag=mesh_diag, core_props=core_props, wire_props=wire_props,
+            frequency=frequency, I_peak=I_peak,
+            turn_area_by_role=turn_area_by_role, component_depth=component_depth,
+            work_dir=work_dir, temperature=temperature,
+            turn_polarity_by_role=turn_polarity_by_role,
+            turn_n_parallels_by_role=turn_n_parallels_by_role,
+            V_primary_peak=V_primary_peak, Z_load=Z_load,
+            topology=topology, primary_winding=primary_winding,
+            is_toroidal=is_toroidal, coordinate_system=coordinate_system,
+        )
+    finally:
+        _cleanup_case(work_dir)
+
+
+def _build_and_run_body(
+    mesh_diag: MeshDiagnostics,
+    core_props: CoreProps,
+    wire_props: WireProps,
+    frequency: float,
+    I_peak: float,
+    turn_area_by_role: dict[str, float],
+    component_depth: float,
+    work_dir: Path,
+    temperature: float = 25.0,
+    turn_polarity_by_role: dict[str, float] | None = None,
+    turn_n_parallels_by_role: dict[str, int] | None = None,
+    V_primary_peak: float | None = None,
+    Z_load: complex | float | None = None,
+    topology: str | None = None,
+    primary_winding: str | None = None,
+    is_toroidal: bool = False,
+    coordinate_system: str | None = None,
+) -> ElmerResults:
     _coord_sys = coordinate_system if coordinate_system is not None else ("Cartesian" if is_toroidal else "Axi Symmetric")
     # 1) Convert gmsh mesh to Elmer
     mesh_dir = convert_gmsh_to_elmer(mesh_diag.msh_path, work_dir)
@@ -516,6 +592,40 @@ def build_and_run_transient(
             for a sinusoidal drive.
     """
     work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        return _build_and_run_transient_body(
+            mesh_diag=mesh_diag, core_props=core_props, wire_props=wire_props,
+            frequency=frequency, turn_area_by_role=turn_area_by_role,
+            component_depth=component_depth, work_dir=work_dir,
+            temperature=temperature,
+            turn_polarity_by_role=turn_polarity_by_role,
+            turn_n_parallels_by_role=turn_n_parallels_by_role,
+            waveform_by_winding=waveform_by_winding, I_peak=I_peak,
+            n_periods=n_periods, n_steps_per_period=n_steps_per_period,
+            is_toroidal=is_toroidal, coordinate_system=coordinate_system,
+        )
+    finally:
+        _cleanup_case(work_dir)
+
+
+def _build_and_run_transient_body(
+    mesh_diag: MeshDiagnostics,
+    core_props: CoreProps,
+    wire_props: WireProps,
+    frequency: float,
+    turn_area_by_role: dict[str, float],
+    component_depth: float,
+    work_dir: Path,
+    temperature: float = 25.0,
+    turn_polarity_by_role: dict[str, float] | None = None,
+    turn_n_parallels_by_role: dict[str, int] | None = None,
+    waveform_by_winding: dict[str, list[float]] | None = None,
+    I_peak: float = 1.0,
+    n_periods: int = 2,
+    n_steps_per_period: int = 100,
+    is_toroidal: bool = False,
+    coordinate_system: str | None = None,
+) -> ElmerResults:
     _coord_sys = coordinate_system if coordinate_system is not None else (
         "Cartesian" if is_toroidal else "Axi Symmetric"
     )
