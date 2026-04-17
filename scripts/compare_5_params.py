@@ -74,6 +74,75 @@ def _detect_axi(mas: dict) -> bool:
     return (center or {}).get("shape", "").lower() == "round"
 
 
+def _autocomplete_mas(raw: dict) -> dict:
+    """Fill in every piece MAS needs before FEM / PyOM can run:
+       - resolve shape (str → dict), material (str → dict)
+       - calculate_core_data populates processedDescription + geometricalDescription
+       - build minimal bobbin from the core's central column geometry
+         (PyOM's create_basic_bobbin has a "Unknown bobbin family" bug
+         that blocks every ETD/PQ/EP/EFD example in MAS/examples/)
+       - process_inputs populates peak, rms, waveform, harmonics on every op
+    """
+    mag = raw.setdefault("magnetic", {})
+    core = mag.get("core", {})
+    fd = core.setdefault("functionalDescription", {})
+    if isinstance(fd.get("shape"), str):
+        try: fd["shape"] = PyOM.find_core_shape_by_name(fd["shape"])
+        except Exception: pass
+    if isinstance(fd.get("material"), str):
+        try: fd["material"] = PyOM.find_core_material_by_name(fd["material"])
+        except Exception: pass
+    try:
+        mag["core"] = PyOM.calculate_core_data(core, True)
+    except Exception:
+        pass
+
+    # Minimal bobbin from central column (enough for PyOM L_m / losses paths)
+    pd = mag.get("core", {}).get("processedDescription") or {}
+    cols = pd.get("columns") or []
+    center = next((c for c in cols if c.get("type") == "central"), cols[0] if cols else None)
+    ww_list = pd.get("windingWindows") or []
+    coil = mag.setdefault("coil", {})
+    if center and ww_list and not isinstance(coil.get("bobbin"), dict):
+        coil["bobbin"] = {
+            "processedDescription": {
+                "columnShape": center.get("shape"),
+                "columnWidth": center.get("width"),
+                "columnDepth": center.get("depth"),
+                "columnThickness": 0,
+                "coordinates": [0, 0, 0],
+                "wallThickness": 0,
+                "windingWindows": [ww_list[0]],
+            }
+        }
+
+    # Resolve wire strings → dicts
+    for w in coil.get("functionalDescription", []) or []:
+        if isinstance(w.get("wire"), str):
+            try: w["wire"] = PyOM.find_wire_by_name(w["wire"])
+            except Exception: pass
+
+    # process_inputs fills rms / waveform / harmonics on every op (and
+    # sometimes peak, though not for triangular shapes — we patch that below)
+    try:
+        raw["inputs"] = PyOM.process_inputs(raw["inputs"])
+    except Exception:
+        pass
+
+    # Peak fallback: fill from |waveform.data| when process_inputs left it
+    # as None (it skips this for triangular / PWM waveforms).
+    for op in raw["inputs"].get("operatingPoints", []) or []:
+        for exc in op.get("excitationsPerWinding", []) or []:
+            cur = exc.get("current") or {}
+            proc = cur.setdefault("processed", {})
+            if proc.get("peak") is None:
+                data = (cur.get("waveform") or {}).get("data") or []
+                if data:
+                    proc["peak"] = max(abs(v) for v in data)
+
+    return raw
+
+
 def _pyom_5(raw: dict, temp: float) -> dict:
     """Return all 5 PyOM parameters (best-effort; individual failures set None)."""
     out = dict(L_m=None, L_leak=None, P_cu=None, P_core=None, C_stray=None)
@@ -148,28 +217,7 @@ def _fem_5(raw: dict, temp: float, freq: float, base_name: str) -> dict:
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tf:
         json.dump(raw, tf); tmp = Path(tf.name)
 
-    # MAS/examples ship only minimal "processed" fields (peakToPeak,
-    # offset). FEM needs peak filled in. Use PyOM's process_operating_point
-    # to fill in every derived field before load_mas re-reads the file.
-    try:
-        inputs = raw["inputs"]
-        for i, op in enumerate(inputs["operatingPoints"]):
-            # Need a magnetizing inductance estimate to drive process_operating_point
-            try:
-                Lm_est = float(PyOM.calculate_inductance_from_number_turns_and_gapping(
-                    raw["magnetic"]["core"], raw["magnetic"]["coil"], op, {}
-                ))
-            except Exception:
-                Lm_est = 1e-3  # 1 mH fallback
-            try:
-                inputs["operatingPoints"][i] = PyOM.process_operating_point(op, Lm_est)
-            except Exception:
-                pass
-        with open(tmp, "w") as f:
-            json.dump(raw, f)
-    except Exception:
-        pass
-
+    # raw is assumed already autocompleted by _autocomplete_mas
     loaded = load_mas(tmp)
     mat = loaded["magnetic"]["core"]["functionalDescription"]["material"]
     core_mat = mat if isinstance(mat, dict) else load_core_material(mat)
@@ -280,12 +328,7 @@ def main():
     all_rows = []
     for i, path in enumerate(files, start=1):
         raw = json.load(open(path))
-        # Some files need core/bobbin data processed first
-        if raw["magnetic"]["core"].get("functionalDescription") and not raw["magnetic"]["core"].get("processedDescription"):
-            try:
-                raw["magnetic"]["core"] = PyOM.calculate_core_data(raw["magnetic"]["core"], True)
-            except Exception:
-                pass
+        raw = _autocomplete_mas(raw)   # expand stub MAS → full processed MAS
 
         op0 = raw["inputs"]["operatingPoints"][0]
         temp = float((op0.get("conditions") or {}).get("ambientTemperature") or 22.0)
