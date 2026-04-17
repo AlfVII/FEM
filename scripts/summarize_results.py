@@ -22,7 +22,15 @@ BEST_TSV = ROOT / "scratch" / "best_per_test.tsv"
 def _load_tsv(path: Path) -> list[dict]:
     lines = path.read_text().splitlines()
     header = lines[0].split("\t")
-    return [dict(zip(header, ln.split("\t"))) for ln in lines[1:] if ln.strip()]
+    rows = []
+    for ln in lines[1:]:
+        if not ln.strip() or ln.lstrip().startswith("#"):
+            continue
+        parts = ln.split("\t")
+        if len(parts) != len(header):
+            continue
+        rows.append(dict(zip(header, parts)))
+    return rows
 
 
 def main():

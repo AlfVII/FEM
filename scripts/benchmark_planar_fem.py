@@ -326,15 +326,43 @@ def run_case(test):
 
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--append", action="store_true",
+                    help="Append to OUT_TSV instead of overwriting (resume)")
+    ap.add_argument("--only", default=None,
+                    help="Comma-separated subset of test names to run")
+    args = ap.parse_args()
+
     OUT_TSV.parent.mkdir(parents=True, exist_ok=True)
-    with open(OUT_TSV, "w") as out:
-        out.write("test_name\tfrequency_hz\tP_cu_W\n")
+    done = set()
+    if args.append and OUT_TSV.exists():
+        for ln in OUT_TSV.read_text().splitlines()[1:]:
+            parts = ln.split("\t")
+            if parts:
+                done.add(parts[0])
+        print(f"Already have data for: {sorted(done)}")
+    mode = "a" if args.append else "w"
+    with open(OUT_TSV, mode) as out:
+        if mode == "w":
+            out.write("test_name\tfrequency_hz\tP_cu_W\n")
+        only = {x.strip() for x in args.only.split(",")} if args.only else None
         for test in TEST_CASES:
+            if only and test["name"] not in only:
+                continue
+            if args.append and test["name"] in done:
+                print(f"Skipping {test['name']} (already done)")
+                continue
             print(f"\n======== {test['name']} ========")
-            res = run_case(test)
-            for freq, pcu in res:
-                out.write(f"{test['name']}\t{freq}\t{pcu:.6f}\n")
-            out.flush()
+            try:
+                res = run_case(test)
+                for freq, pcu in res:
+                    out.write(f"{test['name']}\t{freq}\t{pcu:.6f}\n")
+                out.flush()
+            except Exception as e:
+                print(f"  FAILED {test['name']}: {type(e).__name__}: {e}")
+                out.write(f"# {test['name']} FAILED: {type(e).__name__}: {e}\n")
+                out.flush()
     print(f"\nDone. Results written to {OUT_TSV}")
 
 

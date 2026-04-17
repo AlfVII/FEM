@@ -139,6 +139,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=None, help="Only process first N files")
     ap.add_argument("--skip-pyom", action="store_true")
+    ap.add_argument("--resume", action="store_true",
+                    help="Append to existing TSV and skip files already recorded")
     args = ap.parse_args()
 
     OUT_PYOM.parent.mkdir(parents=True, exist_ok=True)
@@ -149,25 +151,40 @@ def main():
     print(f"Skipped list: {OUT_SKIP}")
 
     if not args.skip_pyom:
-        with open(OUT_PYOM, "w") as f:
-            f.write("mas_file\ttest_freq_hz\tskin\tprox\tfield\tfringing\tP_cu_W\n")
+        # Resume support: skip files already in the TSV
+        done = set()
+        mode = "w"
+        if args.resume and OUT_PYOM.exists():
+            for ln in OUT_PYOM.read_text().splitlines()[1:]:
+                done.add(ln.split("\t", 1)[0])
+            mode = "a"
+            print(f"Resuming; already done: {len(done)} files")
+        with open(OUT_PYOM, mode, buffering=1) as f:
+            if mode == "w":
+                f.write("mas_file\ttest_freq_hz\tskin\tprox\tfield\tfringing\tP_cu_W\n")
             for i, p in enumerate(candidates, start=1):
+                if p.name in done:
+                    print(f"[{i}/{len(candidates)}] skip {p.name} (already done)")
+                    continue
                 try:
                     raw = json.load(open(p))
                 except Exception:
                     continue
-                # Use temp from the op conditions if present, else 22°C
                 op0 = raw["inputs"]["operatingPoints"][0]
                 temp = float((op0.get("conditions") or {}).get("ambientTemperature") or 22.0)
-                print(f"[{i}/{len(candidates)}] {p.name} (temp={temp}°C)")
+                print(f"[{i}/{len(candidates)}] {p.name} (temp={temp}°C)", flush=True)
+                # Mark file as attempted BEFORE running — so if PyOM segfaults
+                # (uncatchable from Python), a resume run skips this file.
+                f.write(f"{p.name}\t-1\tATTEMPTED\t-\t-\t-\t0\n")
+                f.flush()
                 try:
                     rows = _pyom_sweep(raw, FREQS_KEY, temp)
                     for freq, skin, prox, fld, fr, P in rows:
                         f.write(f"{p.name}\t{freq}\t{skin}\t{prox}\t{fld}\t{fr}\t{P:.6f}\n")
                     f.flush()
-                    print(f"  → {len(rows)} rows")
+                    print(f"  → {len(rows)} rows", flush=True)
                 except Exception as e:
-                    print(f"  ERROR: {type(e).__name__}: {str(e)[:100]}")
+                    print(f"  ERROR: {type(e).__name__}: {str(e)[:200]}", flush=True)
         print(f"\nPyOM sweep written to {OUT_PYOM}")
 
 

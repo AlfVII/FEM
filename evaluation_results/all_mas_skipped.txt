@@ -1,0 +1,57 @@
+PFC_Inputs.mas.json	no magnetic or inputs
+calculate_leakage_inductance_for_a_planar_magnetic_from_the_web_2_643.json	no magnetic or inputs
+calculate_leakage_inductance_for_a_planar_magnetic_from_the_web_2_644.json	no magnetic or inputs
+calculate_leakage_inductance_for_a_planar_magnetic_from_the_web_631.json	no magnetic or inputs
+concentric_planar.json	parse err: UnicodeDecodeError
+direct_planar.json	parse err: UnicodeDecodeError
+direct_planar_wire.json	parse err: UnicodeDecodeError
+fast_adviser_flyback_65W_bug.json	no magnetic or inputs
+fast_adviser_llc_300W_segfault.json	no magnetic or inputs
+fast_adviser_llc_300W_segfault_input.json	no magnetic or inputs
+fast_adviser_llc_lm_zero.json	no magnetic or inputs
+planar_10_layers.json	parse err: UnicodeDecodeError
+planar_advise.json	no magnetic or inputs
+planar_advise_from_mas_inputs.json	no magnetic or inputs
+planar_advise_full_mas.json	parse err: UnicodeDecodeError
+planar_advise_full_mas_high_current.json	parse err: UnicodeDecodeError
+planar_advise_inputs_only.json	no magnetic or inputs
+planar_fringing_losses.json	parse err: UnicodeDecodeError
+planar_transformer_complex.json	parse err: UnicodeDecodeError
+process_converter_llc_segfault.json	no magnetic or inputs
+test_catalogueadviser_web_1_2218.json	not a dict
+test_catalogueadviser_web_2_2241.json	not a dict
+test_catalogueadviser_web_3_2256.json	not a dict
+test_catalogueadviser_web_5_2310.json	no magnetic or inputs
+test_circuitsimulatorexporter_simba_json_87.json	no magnetic or inputs
+test_circuitsimulatorexporter_simba_json_ep_core_113.json	no magnetic or inputs
+test_circuitsimulatorexporter_simba_json_toroidal_core_100.json	no magnetic or inputs
+test_circuitsimulatorexporter_simba_json_ur_74.json	no magnetic or inputs
+test_coil_json_10_359.json	no magnetic or inputs
+test_coil_json_5_180.json	no magnetic or inputs
+test_coil_json_8_282.json	no magnetic or inputs
+test_coil_magnetic_field_painter_web_0.json	no magnetic or inputs
+test_coil_magnetic_field_painter_web_0_609.json	no magnetic or inputs
+test_coil_painter_web_1_1429.json	no magnetic or inputs
+test_coil_painter_web_2_1446.json	no magnetic or inputs
+test_coil_painter_web_3_1473.json	no magnetic or inputs
+test_coil_painter_web_4_1493.json	no magnetic or inputs
+test_coil_painter_web_4_1494.json	no magnetic or inputs
+test_coil_painter_web_5_1513.json	no magnetic or inputs
+test_coil_painter_web_6_1530.json	no magnetic or inputs
+test_coreadviser_web_7_1006.json	no magnetic or inputs
+test_coreadviser_web_8_1070.json	no magnetic or inputs
+test_coreadviser_web_9_1162.json	no magnetic or inputs
+test_field_painter_web_0_3410.json	no magnetic or inputs
+test_field_painter_web_1_3429.json	no magnetic or inputs
+test_field_painter_web_3_3469.json	no magnetic or inputs
+test_inductance_bug_web_0_1009.json	no magnetic or inputs
+test_kool_mu_ultra_60_2563.json	no magnetic or inputs
+test_magneticadviser_web_0_844.json	no magnetic or inputs
+test_magneticadviser_web_4_906.json	no magnetic or inputs
+test_magneticadviser_web_5_922.json	no magnetic or inputs
+test_magneticadviser_web_6_946.json	no magnetic or inputs
+test_npf_26_2589.json	no magnetic or inputs
+test_simulator_web_0_1084.json	no magnetic or inputs
+test_simulator_web_1_1095.json	no magnetic or inputs
+test_simulator_web_1_1096.json	no magnetic or inputs
+test_sweeper_winding_losses_over_frequency_web_1_955.json	no magnetic or inputs

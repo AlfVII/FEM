@@ -1,0 +1,7 @@
+test_name	best_skin	best_prox	best_field	best_fringing	score	n_matched
+One_Turn_ER_No_Fringing	Ferreira	Lammeraner	BinnsLawrenson	Roshen	0.1044	2
+One_Turn_Fringing	Lotfi	Lammeraner	Lammeraner	Albach	0.0196	2
+Sixteen_Turns_Fringing_Close	Kutkut	Ferreira	Lammeraner	Roshen	1.8508	4
+Sixteen_Turns_Fringing_Far	Lotfi	Lammeraner	Lammeraner	Roshen	1.1783	3
+Sixteen_Turns_Interleaving	Muehlethaler	Lammeraner	Wang	Albach	0.2312	3
+Sixteen_Turns_No_Fringing	Kutkut	Lammeraner	Lammeraner	Albach	0.3316	2
