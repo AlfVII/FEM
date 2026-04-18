@@ -97,6 +97,18 @@ def _autocomplete_mas(raw: dict) -> dict:
     except Exception:
         pass
 
+    # Sanitize core windingWindows: strip cross-schema null fields so oneOf
+    # validation passes in PyOM 1.3.7+. calculate_core_data returns winding
+    # windows with fields from BOTH radial and rectangular schemas set to null.
+    _core_pd = (mag.get("core") or {}).get("processedDescription") or {}
+    for _ww in (_core_pd.get("windingWindows") or []):
+        if _ww.get("angle") is not None:  # radialWindingWindow
+            for _k in ("height", "width", "sectionsAlignment"):
+                _ww.pop(_k, None)
+        else:  # rectangularWindingWindow
+            for _k in ("angle", "radialHeight"):
+                _ww.pop(_k, None)
+
     # Minimal bobbin from central column (enough for PyOM L_m / losses paths).
     # Include functionalDescription.family/shape/dimensions so MKF's C++
     # factory (Bobbin.cpp:191 BobbinDataProcessor::factory) can dispatch
@@ -111,6 +123,17 @@ def _autocomplete_mas(raw: dict) -> dict:
         shape_obj = mag["core"]["functionalDescription"].get("shape") or {}
         if not isinstance(shape_obj, dict):
             shape_obj = {}
+        # Strip cross-schema null fields so windingWindows passes oneOf validation
+        # in PyOM 1.3.7+. JSON Schema `required` checks presence not non-null value,
+        # so a dict with both angle=null and height=null would match BOTH radial and
+        # rectangular schemas, causing oneOf to fail.
+        ww = dict(ww_list[0])
+        if ww.get("angle") is not None:  # radialWindingWindow
+            for k in ("height", "width", "sectionsAlignment"):
+                ww.pop(k, None)
+        else:  # rectangularWindingWindow
+            for k in ("angle", "radialHeight"):
+                ww.pop(k, None)
         coil["bobbin"] = {
             "functionalDescription": {
                 "family": shape_obj.get("family", "e"),
@@ -125,7 +148,7 @@ def _autocomplete_mas(raw: dict) -> dict:
                 "columnThickness": 0,
                 "coordinates": [0, 0, 0],
                 "wallThickness": 0,
-                "windingWindows": [ww_list[0]],
+                "windingWindows": [ww],
             }
         }
 
@@ -156,6 +179,20 @@ def _autocomplete_mas(raw: dict) -> dict:
                 coil = wound
         except Exception:
             pass
+
+    # PyOM 1.3.7 rejects certain bobbin family strings (eq, planar er,
+    # planar e, t, c, lp) in calculate_* calls. Remap AFTER winding so
+    # PyOM.wind() still runs with the correct family (it accepts all families).
+    _BOBBIN_FAMILY_MAP = {
+        "eq": "e", "planar er": "er", "planar e": "e",
+        "t": "e", "c": "e", "lp": "e",
+    }
+    _coil_bobbin = (mag.get("coil") or {}).get("bobbin")
+    if isinstance(_coil_bobbin, dict):
+        _fd = _coil_bobbin.get("functionalDescription") or {}
+        _fam = (_fd.get("family") or "").lower()
+        if _fam in _BOBBIN_FAMILY_MAP:
+            _fd["family"] = _BOBBIN_FAMILY_MAP[_fam]
 
     # process_inputs fills rms / waveform / harmonics on every op (and
     # sometimes peak, though not for triangular shapes — we patch that below)
@@ -249,8 +286,16 @@ def _pyom_5(raw: dict, temp: float) -> dict:
 def _fem_5(raw: dict, temp: float, freq: float, base_name: str) -> dict:
     """Run FEM axi/Cartesian and extract all 5 parameters."""
     out = dict(L_m=None, L_leak=None, P_cu=None, P_core=None, C_stray=None)
+    # PyOM 1.3.7 fails schema validation on dict bobbins built by _autocomplete_mas
+    # but accepts string sentinels ("Basic", "Dummy"). Swap to the original string
+    # just for the temp file so mas_autocomplete in load_mas passes — FEM geometry
+    # uses include_bobbin=False so the bobbin value never affects the FEM result.
+    fem_raw = copy.deepcopy(raw)
+    _ob = fem_raw.get("magnetic", {}).get("coil", {}).get("bobbin")
+    if isinstance(_ob, dict):
+        fem_raw["magnetic"]["coil"]["bobbin"] = "Dummy"
     with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as tf:
-        json.dump(raw, tf); tmp = Path(tf.name)
+        json.dump(fem_raw, tf); tmp = Path(tf.name)
 
     # raw is assumed already autocompleted by _autocomplete_mas
     loaded = load_mas(tmp)
