@@ -221,6 +221,17 @@ def _pyom_5(raw: dict, temp: float) -> dict:
     mag = raw["magnetic"]
     op = raw["inputs"]["operatingPoints"][0]
 
+    # Toroids: swap the synthetic dict bobbin for "Dummy" before calling
+    # inductance/losses. Our dict bobbin uses family="e" (remapped from "t",
+    # because PyOM 1.3.7 rejects family="t" with a schema error), but the
+    # BobbinE processor then hits `bad optional access` on the toroid's radial
+    # winding window (which has angle/radialHeight, not width/height).
+    # The reluctance path doesn't need the bobbin, so "Dummy" is safe.
+    core_type = (mag.get("core", {}).get("functionalDescription") or {}).get("type")
+    if core_type == "toroidal" and isinstance(mag.get("coil", {}).get("bobbin"), dict):
+        mag = copy.deepcopy(mag)
+        mag["coil"]["bobbin"] = "Dummy"
+
     # L_m
     try:
         r = PyOM.calculate_inductance_from_number_turns_and_gapping(
