@@ -312,13 +312,16 @@ def _build_and_run_body(
                 L_mat[i][j] = res_ij.L_m
 
         L_m = L_mat[0][0]
+        import numpy as np
+        L_arr = np.asarray(L_mat)
         try:
-            import numpy as np
-            L_arr = np.asarray(L_mat)
             L_inv = np.linalg.inv(L_arr)
-            L_leak = float(1.0 / L_inv[0, 0])
-        except Exception:
-            L_leak = None
+        except np.linalg.LinAlgError as e:
+            raise RuntimeError(
+                f"Inductance matrix is singular; cannot extract leakage "
+                f"inductance. This indicates a broken multi-winding solve. "
+                f"L_mat={L_mat}") from e
+        L_leak = float(1.0 / L_inv[0, 0])
 
         # Print matrix
         print("[xfmr] Inductance matrix [H]:")
@@ -537,7 +540,9 @@ def _build_and_run_body(
         if C_matrix and all_windings:
             C_stray = C_matrix[all_windings[0]][all_windings[0]]
     except Exception as e:
-        print(f"[statelec] failed: {e}")
+        raise RuntimeError(
+            f"Electrostatic (statelec) capacitance solve failed: {e}. "
+            f"Set FEM_SKIP_STATELEC=1 to skip capacitance extraction.") from e
 
     return _build_elmer_results(
         L_m=L_m, L_leak=L_leak, cu_result=cu_result, core_result=core_result,
@@ -641,9 +646,16 @@ def _build_and_run_transient_body(
 
     # Build time-varying J samples for each turn role
     def _I_samples_for_winding(wname: str) -> list[float]:
-        if waveform_by_winding and wname in waveform_by_winding:
+        if waveform_by_winding:
+            # A waveform set was supplied: every winding must be in it. A partial
+            # set is a wiring bug, not a cue to fabricate a sinusoid for the gap.
+            if wname not in waveform_by_winding:
+                raise KeyError(
+                    f"Winding {wname!r} has no waveform in waveform_by_winding "
+                    f"(have: {sorted(waveform_by_winding)}); refusing to fabricate "
+                    f"a sinusoidal drive for a partially-specified set.")
             return waveform_by_winding[wname]
-        # Sinusoidal fallback
+        # No waveforms supplied at all: documented single-winding sinusoidal default.
         N = n_steps_per_period
         return [I_peak * math.sin(omega * i * T / N) for i in range(N)]
 
@@ -867,7 +879,9 @@ def _build_and_run_transient_body(
         if C_matrix and all_windings:
             C_stray = C_matrix[all_windings[0]][all_windings[0]]
     except Exception as e:
-        print(f"[statelec] failed: {e}")
+        raise RuntimeError(
+            f"Electrostatic (statelec) capacitance solve failed: {e}. "
+            f"Set FEM_SKIP_STATELEC=1 to skip capacitance extraction.") from e
 
     L_leak = None  # transient does not yet separate leakage
 

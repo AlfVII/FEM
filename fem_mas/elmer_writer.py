@@ -301,7 +301,11 @@ def write_sif(
     # ---- Circuit body force: signed current [A] per turn source ----
     circuit_bf_lines = ['Body Force 1', '  Name = "Circuit"']
     for k, pname in enumerate(turn_roles, start=1):
-        I_val = case.turn_J_peak.get(pname, 0.0)  # signed current [A]
+        if pname not in case.turn_J_peak:
+            raise KeyError(
+                f"Turn role {pname!r} has no current assignment in turn_J_peak "
+                f"(have: {sorted(case.turn_J_peak)}); refusing to drive it at 0 A.")
+        I_val = case.turn_J_peak[pname]  # signed current [A]
         circuit_bf_lines.append(f'  src{k} Re = Real {I_val:.6e}')
         circuit_bf_lines.append(f'  src{k} Im = Real 0.0')
     circuit_bf_lines.append('End')
@@ -513,8 +517,16 @@ def write_sif_stranded_harmonic(
     bodyforce_blocks: list[str] = []
     for pname in turn_roles:
         tags = case.physical_to_body[pname]
-        area = turn_area_by_role.get(pname, 1e-30)
-        I_val = case.turn_J_peak.get(pname, 0.0)
+        if pname not in turn_area_by_role:
+            raise KeyError(
+                f"Turn role {pname!r} missing from turn_area_by_role "
+                f"(have: {sorted(turn_area_by_role)}); cannot compute J = I/A.")
+        if pname not in case.turn_J_peak:
+            raise KeyError(
+                f"Turn role {pname!r} missing from turn_J_peak "
+                f"(have: {sorted(case.turn_J_peak)}); cannot compute J = I/A.")
+        area = turn_area_by_role[pname]
+        I_val = case.turn_J_peak[pname]
         # Current density [A/m²] = I [A] / Area [m²]
         J_val = I_val / max(area, 1e-30)
         body_to_id[pname] = body_idx

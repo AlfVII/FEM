@@ -145,8 +145,21 @@ def compute_results(
     # Nodal field data — support both old ("potential re") and new ("a re") naming
     pd = {k.lower(): v for k, v in m.point_data.items()}
     cd = {k.lower(): v for k, v in m.cell_data.items()}
-    A_re = np.asarray(pd.get("a re", pd.get("potential re", np.zeros(len(pts))))).ravel()
-    A_im = np.asarray(pd.get("a im", pd.get("potential im", np.zeros(len(pts))))).ravel()
+    # The magnetic vector potential A_z is THE primary solution; flux linkage
+    # (and thus L_m) is built from it. A missing A field means the solve failed,
+    # so throw rather than silently substitute zeros (which would report L_m=0).
+    # A_im is legitimately absent in a DC solve, so only A_re is required.
+    if "a re" in pd:
+        A_re = np.asarray(pd["a re"]).ravel()
+        A_im = np.asarray(pd.get("a im", np.zeros(len(pts)))).ravel()
+    elif "potential re" in pd:
+        A_re = np.asarray(pd["potential re"]).ravel()
+        A_im = np.asarray(pd.get("potential im", np.zeros(len(pts)))).ravel()
+    else:
+        raise RuntimeError(
+            f"VTU {vtu_path.name} has no magnetic vector potential "
+            f"('a re' or 'potential re'); the solve produced no A_z field. "
+            f"Available point fields: {sorted(pd)}")
 
     # B field: bSolver exports "b re 1/2" and "b im 1/2" as cell data;
     # old CalcFields uses "magnetic flux density re/im" as point Nx2 arrays.
@@ -187,13 +200,17 @@ def compute_results(
         Bi = np.stack([pd["b im 1"], pd.get("b im 2", np.zeros(len(pts)))], axis=1)
         Br_t = _per_triangle_node_mean(Br, tris)
         Bi_t = _per_triangle_node_mean(Bi, tris)
-    else:
-        Br_raw = pd.get("magnetic flux density re", np.zeros((len(pts), 2)))
+    elif "magnetic flux density re" in pd:
         Bi_raw = pd.get("magnetic flux density im", np.zeros((len(pts), 2)))
-        Br = np.asarray(Br_raw)[:, :2]
+        Br = np.asarray(pd["magnetic flux density re"])[:, :2]
         Bi = np.asarray(Bi_raw)[:, :2]
         Br_t = _per_triangle_node_mean(Br, tris)
         Bi_t = _per_triangle_node_mean(Bi, tris)
+    else:
+        raise RuntimeError(
+            f"VTU {vtu_path.name} has no magnetic flux density field (none of "
+            f"'b re' / 'b re 1' / 'magnetic flux density re'); CalcFields/bSolver "
+            f"wrote no B. Point fields: {sorted(pd)}; cell fields: {sorted(cd)}")
     B_mag2 = Br_t[:, 0] ** 2 + Br_t[:, 1] ** 2 + Bi_t[:, 0] ** 2 + Bi_t[:, 1] ** 2
 
     # Body masks
@@ -362,7 +379,7 @@ def compute_results(
     P_core_eddy = float((JH_t[core_mask] * dV[core_mask]).sum())
 
     # ---- Peak B in core (for sanity, useful for iGSE check) ----
-    # Use the 99th percentile instead of the strict max — in 2D Cartesian
+    # Use the 95th percentile instead of the strict max — in 2D Cartesian
     # XY mode single-cell B-field hotspots near point-like wire bodies can
     # give unphysical values (50–100 T) that are purely numerical singularities
     # and don't represent the physical core flux density.
@@ -602,7 +619,13 @@ def compute_results_transient(
             if _lm_pol is not None and nm in _lm_pol:
                 polarity = _lm_pol[nm]
             else:
-                polarity = -1.0 if nm.endswith("_minus") else 1.0
+                polarity = 1.0
+            # The drive in run_elmer multiplies I_body by the _minus leg sign, so
+            # mirror it here (as compute_results does unconditionally). _lm_pol is a
+            # winding *selector* (1/0), NOT a signed map, so without this flip the
+            # ±A_z contributions of a split turn's two legs cancel and L_m collapses.
+            if nm.endswith("_minus"):
+                polarity = -polarity
             if polarity == 0.0:
                 continue
             n_par = (turn_n_parallels or {}).get(nm, 1)
@@ -648,7 +671,14 @@ def compute_results_transient(
         B_mag2_all[:, tris[:, 0]] + B_mag2_all[:, tris[:, 1]] + B_mag2_all[:, tris[:, 2]]
     ) / 3.0  # (n, n_tri)
     if core_mask.any():
-        B_peak_core = float(np.sqrt(np.max(B_mag_tri[:, core_mask])))
+        # Match the harmonic path: 95th percentile over the core cells (and time
+        # steps) rather than the strict max, to suppress 1/r B hotspots at
+        # point-like wires in 2D Cartesian mode that otherwise blow up iGSE.
+        core_B2 = B_mag_tri[:, core_mask]
+        if core_B2.size > 10:
+            B_peak_core = float(np.sqrt(np.percentile(core_B2, 95.0)))
+        else:
+            B_peak_core = float(np.sqrt(np.max(core_B2)))
     else:
         B_peak_core = 0.0
 

@@ -18,6 +18,30 @@ def _nearest_value(entries: list[dict[str, Any]], key: str, target: float) -> fl
     return float(best["value"])
 
 
+def _interp_by_temperature(entries: list[dict[str, Any]], target: float) -> float:
+    """Linear interpolation of {key: T, "value": v} entries by temperature.
+
+    Unlike _nearest_value this interpolates between tabulated temperatures so a
+    resistivity given at, e.g., 20 C and 100 C is corrected to the operating
+    temperature instead of snapping to the nearest table point (which silently
+    drops the copper temperature coefficient, under-estimating P_cu by ~30% at
+    100 C). Out-of-range targets clamp to the endpoint (single-entry tables
+    cannot be corrected without a temperature coefficient, which is the data's
+    own limitation, not a bug to paper over)."""
+    if not entries:
+        raise ValueError("Empty entries list")
+    pts = sorted((float(e["temperature"]), float(e["value"])) for e in entries)
+    if target <= pts[0][0]:
+        return pts[0][1]
+    if target >= pts[-1][0]:
+        return pts[-1][1]
+    for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+        if t0 <= target <= t1:
+            frac = (target - t0) / (t1 - t0)
+            return v0 + frac * (v1 - v0)
+    return pts[-1][1]
+
+
 @dataclass
 class CoreProps:
     name: str
@@ -64,7 +88,15 @@ def resolve_core(core_material: dict[str, Any], temperature: float, frequency: f
     if isinstance(init, list):
         mu_r_dc = _nearest_value(init, "temperature", temperature)
     elif isinstance(init, dict):
-        mu_r_dc = float(init.get("value", init.get("magnitude", 0)))
+        if "value" in init:
+            mu_r_dc = float(init["value"])
+        elif "magnitude" in init:
+            mu_r_dc = float(init["magnitude"])
+        else:
+            raise ValueError(
+                f"Core material {name!r} permeability.initial has neither "
+                f"'value' nor 'magnitude': {init!r}. Refusing to default to "
+                f"mu_r=0 (would silently collapse inductance to air).")
     else:
         mu_r_dc = float(init)
     complex_perm = (core_material.get("permeability") or {}).get("complex") or {}
@@ -164,7 +196,7 @@ def resolve_wire(wire_material: dict[str, Any], temperature: float) -> WireProps
     name = wire_material.get("name", "?")
     res = wire_material.get("resistivity")
     if isinstance(res, list):
-        rho = _nearest_value(res, "temperature", temperature)
+        rho = _interp_by_temperature(res, temperature)
     elif isinstance(res, dict):
         ref_rho = float(res["referenceValue"])
         tc = float(res.get("temperatureCoefficient", 0.0))
